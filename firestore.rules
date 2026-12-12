@@ -1,0 +1,120 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    function isValidCategory(cat) {
+      return cat in ['action', 'adventure', 'puzzle', 'racing', 'sports', 'strategy'];
+    }
+
+    function isValidPlayerProfile(data) {
+      return data.keys().hasAll(['displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'])
+        && data.keys().hasOnly(['displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'])
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.photoUrl is string && data.photoUrl.size() <= 1000
+        && data.totalPlays is int && data.totalPlays >= 0
+        && data.lastPlayedGameId is string && data.lastPlayedGameId.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecentPlay(data, gameId) {
+      return data.keys().hasAll(['gameId', 'title', 'category', 'coverUrl', 'playCount', 'lastPlayedAt'])
+        && data.keys().hasOnly(['gameId', 'title', 'category', 'coverUrl', 'playCount', 'lastPlayedAt'])
+        && data.gameId is string && isValidId(data.gameId) && data.gameId == gameId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.category is string && isValidCategory(data.category)
+        && data.coverUrl is string && data.coverUrl.size() >= 1 && data.coverUrl.size() <= 1000
+        && data.playCount is int && data.playCount >= 1
+        && data.lastPlayedAt is timestamp;
+    }
+
+    function isValidPlayerLike(data, gameId) {
+      return data.keys().hasAll(['gameId', 'likedAt'])
+        && data.keys().hasOnly(['gameId', 'likedAt'])
+        && data.gameId is string && isValidId(data.gameId) && data.gameId == gameId
+        && data.likedAt is timestamp;
+    }
+
+    // Published game catalog (read-only from client SDK; server manages admin mutations)
+    match /games/{gameId} {
+      allow get: if isValidId(gameId) && existing().status == 'published';
+      allow list: if resource.data.status == 'published';
+      allow create, update, delete: if false;
+    }
+
+    // Player progress & profile (strictly isolated to authenticated Google owner)
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidPlayerProfile(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidPlayerProfile(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId);
+
+      match /recentPlays/{gameId} {
+        allow get: if isOwner(userId) && isValidId(gameId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && isValidId(gameId)
+          && isValidRecentPlay(incoming(), gameId)
+          && incoming().lastPlayedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(gameId)
+          && isValidRecentPlay(incoming(), gameId)
+          && incoming().gameId == existing().gameId
+          && incoming().lastPlayedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'category', 'coverUrl', 'playCount', 'lastPlayedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(gameId);
+      }
+
+      match /likedGames/{gameId} {
+        allow get: if isOwner(userId) && isValidId(gameId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && isValidId(gameId)
+          && isValidPlayerLike(incoming(), gameId)
+          && incoming().likedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(gameId);
+      }
+    }
+  }
+}

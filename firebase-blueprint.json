@@ -1,0 +1,203 @@
+{
+  "entities": {
+    "Game": {
+      "title": "Game",
+      "description": "An uploaded HTML5 game archived as a ZIP package and published to MO GAMES.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display title of the game."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000,
+          "description": "Brief description and controls guide for the game."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["action", "adventure", "puzzle", "racing", "sports", "strategy"],
+          "description": "Primary game genre category."
+        },
+        "coverUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "URL or server path to the game cover image."
+        },
+        "entryUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Sandboxed entry HTML5 URL pointing to extracted index.html."
+        },
+        "zipFileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Original uploaded ZIP filename."
+        },
+        "zipSizeBytes": {
+          "type": "number",
+          "description": "Size of the uploaded ZIP archive in bytes."
+        },
+        "fileCount": {
+          "type": "number",
+          "description": "Number of extracted files inside the ZIP package."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["published", "hidden"],
+          "description": "Visibility status of the game on the storefront."
+        },
+        "sortOrder": {
+          "type": "number",
+          "description": "Manual ordering index for sorting games."
+        },
+        "playsCount": {
+          "type": "number",
+          "description": "Total recorded game launches."
+        },
+        "likesCount": {
+          "type": "number",
+          "description": "Total recorded player likes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the game was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the game was last updated."
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "category",
+        "coverUrl",
+        "entryUrl",
+        "zipFileName",
+        "zipSizeBytes",
+        "fileCount",
+        "status",
+        "sortOrder",
+        "playsCount",
+        "likesCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Signed-in player progress summary synced via Google Sign-In.",
+      "type": "object",
+      "properties": {
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Player public display name."
+        },
+        "photoUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Player avatar URL."
+        },
+        "totalPlays": {
+          "type": "number",
+          "description": "Total games launched by this player."
+        },
+        "lastPlayedGameId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "Most recently launched game ID."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last progress sync timestamp."
+        }
+      },
+      "required": ["displayName", "photoUrl", "totalPlays", "lastPlayedGameId", "updatedAt"]
+    },
+    "PlayerRecentPlay": {
+      "title": "PlayerRecentPlay",
+      "description": "Recently played game progress entry for a signed-in player.",
+      "type": "object",
+      "properties": {
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["action", "adventure", "puzzle", "racing", "sports", "strategy"]
+        },
+        "coverUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "playCount": {
+          "type": "number"
+        },
+        "lastPlayedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["gameId", "title", "category", "coverUrl", "playCount", "lastPlayedAt"]
+    },
+    "PlayerLike": {
+      "title": "PlayerLike",
+      "description": "Player game like record.",
+      "type": "object",
+      "properties": {
+        "gameId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "likedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["gameId", "likedAt"]
+    }
+  },
+  "firestore": {
+    "/games/{gameId}": {
+      "schema": { "$ref": "#/entities/Game" },
+      "description": "Publicly readable catalog of published HTML5 games."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Private player profile progress owned by userId."
+    },
+    "/users/{userId}/recentPlays/{gameId}": {
+      "schema": { "$ref": "#/entities/PlayerRecentPlay" },
+      "description": "Player recently played games history."
+    },
+    "/users/{userId}/likedGames/{gameId}": {
+      "schema": { "$ref": "#/entities/PlayerLike" },
+      "description": "Player liked games list."
+    }
+  }
+}

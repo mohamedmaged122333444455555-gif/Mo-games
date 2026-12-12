@@ -1,0 +1,268 @@
+import type { GameAdRecord, GameRecord, SiteSettings } from '../types/game.ts';
+
+// In-memory admin token (never stored in localStorage/sessionStorage)
+let adminBearerToken: string | null = null;
+let onAdminUnauthorizedCallback: (() => void) | null = null;
+
+export function setAdminToken(token: string | null): void {
+  adminBearerToken = token;
+}
+
+export function getAdminToken(): string | null {
+  return adminBearerToken;
+}
+
+export function setOnAdminUnauthorized(cb: (() => void) | null): void {
+  onAdminUnauthorizedCallback = cb;
+}
+
+function adminHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  if (adminBearerToken) {
+    headers['Authorization'] = `Bearer ${adminBearerToken}`;
+  }
+  return headers;
+}
+
+export interface AdminAuthStatus {
+  configured: boolean;
+  mode: 'env' | 'claimed' | 'unconfigured';
+  authenticated: boolean;
+  authMethod: 'password' | null;
+}
+
+export interface PreviewResponse {
+  previewId: string;
+  previewUrl: string;
+  entryHtmlPath: string;
+  zipFileName: string;
+  zipSizeBytes: number;
+  fileCount: number;
+}
+
+export interface AdminGameRecord extends GameRecord {
+  adminPreviewUrl?: string;
+}
+
+async function parseJsonOrThrow<T>(res: Response, notifyOn401 = false): Promise<T> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 401 && notifyOn401 && adminBearerToken) {
+      setAdminToken(null);
+      onAdminUnauthorizedCallback?.();
+    }
+    const msg = data.errorAr || data.error || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export async function fetchPublicGames(): Promise<GameRecord[]> {
+  const res = await fetch('/api/games');
+  const data = await parseJsonOrThrow<{ games: GameRecord[] }>(res);
+  return data.games;
+}
+
+export async function fetchPublicGameById(id: string): Promise<GameRecord> {
+  const res = await fetch(`/api/games/${encodeURIComponent(id)}`, {
+    headers: adminHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ game: GameRecord }>(res);
+  return data.game;
+}
+
+export async function recordGamePlay(id: string): Promise<number> {
+  const res = await fetch(`/api/games/${encodeURIComponent(id)}/play`, {
+    method: 'POST',
+  });
+  const data = await parseJsonOrThrow<{ playsCount: number }>(res);
+  return data.playsCount;
+}
+
+export async function toggleGameLike(
+  id: string,
+  action: 'like' | 'unlike'
+): Promise<number> {
+  const res = await fetch(`/api/games/${encodeURIComponent(id)}/like`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+  const data = await parseJsonOrThrow<{ likesCount: number }>(res);
+  return data.likesCount;
+}
+
+export async function fetchSiteSettings(): Promise<SiteSettings> {
+  const res = await fetch('/api/settings');
+  const data = await parseJsonOrThrow<{ settings: SiteSettings }>(res);
+  return data.settings;
+}
+
+export async function recordTelegramClick(): Promise<number> {
+  const res = await fetch('/api/telegram/click', { method: 'POST' });
+  const data = await parseJsonOrThrow<{ telegramClicks: number }>(res);
+  return data.telegramClicks;
+}
+
+export async function updateAdminSiteSettings(
+  payload: Partial<Pick<SiteSettings, 'telegramUrl' | 'supportUrl' | 'supportNote'>>
+): Promise<SiteSettings> {
+  const res = await fetch('/api/admin/settings', {
+    method: 'PATCH',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<{ settings: SiteSettings }>(res, true);
+  return data.settings;
+}
+
+export async function fetchPublicAds(): Promise<GameAdRecord[]> {
+  const res = await fetch('/api/ads');
+  const data = await parseJsonOrThrow<{ ads: GameAdRecord[] }>(res);
+  return data.ads;
+}
+
+export async function recordAdImpression(adId: string): Promise<void> {
+  await fetch(`/api/ads/${encodeURIComponent(adId)}/impression`, {
+    method: 'POST',
+  }).catch(() => undefined);
+}
+
+export async function recordAdClick(adId: string): Promise<void> {
+  await fetch(`/api/ads/${encodeURIComponent(adId)}/click`, {
+    method: 'POST',
+  }).catch(() => undefined);
+}
+
+export async function fetchAdminAds(): Promise<GameAdRecord[]> {
+  const res = await fetch('/api/admin/ads', {
+    headers: adminHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ ads: GameAdRecord[] }>(res, true);
+  return data.ads;
+}
+
+export async function createAdminAd(formData: FormData): Promise<GameAdRecord> {
+  const res = await fetch('/api/admin/ads', {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: formData,
+  });
+  const data = await parseJsonOrThrow<{ ad: GameAdRecord }>(res, true);
+  return data.ad;
+}
+
+export async function updateAdminAd(
+  id: string,
+  payload: Partial<Pick<GameAdRecord, 'active' | 'placement'>>
+): Promise<GameAdRecord> {
+  const res = await fetch(`/api/admin/ads/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<{ ad: GameAdRecord }>(res, true);
+  return data.ad;
+}
+
+export async function deleteAdminAd(id: string): Promise<void> {
+  const res = await fetch(`/api/admin/ads/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res, true);
+}
+
+export async function fetchAdminAuthStatus(): Promise<AdminAuthStatus> {
+  const res = await fetch('/api/admin/auth/status', {
+    headers: adminHeaders(),
+  });
+  return parseJsonOrThrow<AdminAuthStatus>(res);
+}
+
+export async function setupAdminPassword(password: string): Promise<{ token: string }> {
+  const res = await fetch('/api/admin/auth/setup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const data = await parseJsonOrThrow<{ token: string }>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function loginAdminWithPassword(password: string): Promise<{ token: string }> {
+  const res = await fetch('/api/admin/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const data = await parseJsonOrThrow<{ token: string }>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function logoutAdmin(): Promise<void> {
+  await fetch('/api/admin/auth/logout', {
+    method: 'POST',
+    headers: adminHeaders(),
+  }).catch(() => undefined);
+  setAdminToken(null);
+}
+
+export async function fetchAdminGames(): Promise<AdminGameRecord[]> {
+  const res = await fetch('/api/admin/games', {
+    headers: adminHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ games: AdminGameRecord[] }>(res, true);
+  return data.games;
+}
+
+export async function previewZipPackage(zipFile: File): Promise<PreviewResponse> {
+  const form = new FormData();
+  form.append('gameZip', zipFile);
+  const res = await fetch('/api/admin/preview', {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: form,
+  });
+  return parseJsonOrThrow<PreviewResponse>(res, true);
+}
+
+export async function createAdminGame(formData: FormData): Promise<GameRecord> {
+  const res = await fetch('/api/admin/games', {
+    method: 'POST',
+    headers: adminHeaders(),
+    body: formData,
+  });
+  const data = await parseJsonOrThrow<{ game: GameRecord }>(res, true);
+  return data.game;
+}
+
+export async function updateAdminGame(id: string, formData: FormData): Promise<GameRecord> {
+  const res = await fetch(`/api/admin/games/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: adminHeaders(),
+    body: formData,
+  });
+  const data = await parseJsonOrThrow<{ game: GameRecord }>(res, true);
+  return data.game;
+}
+
+export async function reorderAdminGames(orderedIds: string[]): Promise<AdminGameRecord[]> {
+  const res = await fetch('/api/admin/games/reorder', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ orderedIds }),
+  });
+  const data = await parseJsonOrThrow<{ games: AdminGameRecord[] }>(res, true);
+  return data.games;
+}
+
+export async function deleteAdminGame(id: string): Promise<void> {
+  const res = await fetch(`/api/admin/games/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res, true);
+}

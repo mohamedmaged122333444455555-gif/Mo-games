@@ -1,0 +1,8 @@
+{
+  "name": "MO GAMES",
+  "description": "منصة ألعاب HTML5 متكاملة لعرض وتشغيل وإدارة الألعاب مع دعم ملفات ZIP ولوحة تحكم محمية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

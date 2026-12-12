@@ -1,0 +1,1412 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import multer from 'multer';
+import AdmZip from 'adm-zip';
+import dotenv from 'dotenv';
+import {
+  GAME_LIMITS,
+  isSafeActionUrl,
+  isValidResourceId,
+  normalizeDeviceCompatibility,
+  normalizeGameOrientation,
+  validateGameMetadata,
+} from './src/types/game.ts';
+import type {
+  AdPlacement,
+  GameAdRecord,
+  GameCategory,
+  GameRecord,
+  GameStatus,
+  SiteSettings,
+} from './src/types/game.ts';
+import {
+  injectSandboxStorageShim,
+  inspectZipEntries,
+  isLikelyZipBuffer,
+  isStandaloneHtmlFilename,
+  resolveConfinedTargetPath,
+  shouldIgnoreZipEntry,
+} from './src/lib/zipSecurity.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Directories for persisted storage
+const STORAGE_ROOT = path.resolve(__dirname, 'storage');
+const COVERS_DIR = path.resolve(STORAGE_ROOT, 'covers');
+const ADS_DIR = path.resolve(STORAGE_ROOT, 'ads');
+const GAMES_DIR = path.resolve(STORAGE_ROOT, 'games');
+const PREVIEWS_DIR = path.resolve(STORAGE_ROOT, 'previews');
+const CATALOG_FILE = path.resolve(STORAGE_ROOT, 'games.json');
+const ADS_FILE = path.resolve(STORAGE_ROOT, 'ads.json');
+const SETTINGS_FILE = path.resolve(STORAGE_ROOT, 'settings.json');
+const ADMIN_AUTH_FILE = path.resolve(STORAGE_ROOT, 'admin-auth.json');
+
+for (const dir of [STORAGE_ROOT, COVERS_DIR, ADS_DIR, GAMES_DIR, PREVIEWS_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+// Ephemeral in-memory HMAC secret when not explicitly set
+const SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const PREVIEW_TOKEN_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const revokedTokens = new Set<string>();
+
+interface AdminCredentialStore {
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
+interface SessionPayload {
+  sub: string;
+  method: 'password';
+  exp: number;
+  jti: string;
+}
+
+function signToken(payload: object): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySignedToken<T extends { exp?: number; jti?: string }>(token: string): T | null {
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, providedSig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+
+  const sigBufA = Buffer.from(providedSig, 'utf8');
+  const sigBufB = Buffer.from(expectedSig, 'utf8');
+  if (sigBufA.length !== sigBufB.length || !crypto.timingSafeEqual(sigBufA, sigBufB)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+    if (decoded.exp && Date.now() > decoded.exp) {
+      return null;
+    }
+    if (decoded.jti && revokedTokens.has(decoded.jti)) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function createAdminSession(sub: string) {
+  const exp = Date.now() + SESSION_TTL_MS;
+  const payload: SessionPayload = {
+    sub,
+    method: 'password',
+    exp,
+    jti: crypto.randomUUID(),
+  };
+  return {
+    token: signToken(payload),
+    expiresAt: new Date(exp).toISOString(),
+    method: 'password' as const,
+  };
+}
+
+function readAdminCreds(): AdminCredentialStore | null {
+  try {
+    if (!fs.existsSync(ADMIN_AUTH_FILE)) return null;
+    const raw = fs.readFileSync(ADMIN_AUTH_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as AdminCredentialStore;
+    if (parsed?.salt && parsed?.hash) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function hashPassword(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, saltHex, 64).toString('hex');
+}
+
+function verifyEnvOrStoredPassword(password: string): boolean {
+  const envPass = process.env.ADMIN_PASSWORD;
+  if (envPass && envPass.trim().length > 0) {
+    const a = Buffer.from(password, 'utf8');
+    const b = Buffer.from(envPass, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  const stored = readAdminCreds();
+  if (!stored) return false;
+  const computed = Buffer.from(hashPassword(password, stored.salt), 'hex');
+  const expected = Buffer.from(stored.hash, 'hex');
+  return computed.length === expected.length && crypto.timingSafeEqual(computed, expected);
+}
+
+// Atomic JSON file read/write for catalog
+function readCatalog(): GameRecord[] {
+  try {
+    if (!fs.existsSync(CATALOG_FILE)) return [];
+    const raw = fs.readFileSync(CATALOG_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as GameRecord[]).map((g) => ({
+      ...g,
+      orientation: normalizeGameOrientation(g.orientation),
+      deviceCompatibility: normalizeDeviceCompatibility(g.deviceCompatibility),
+      playsCount: Math.max(0, Number(g.playsCount) || 0),
+      likesCount: Math.max(0, Number(g.likesCount) || 0),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function writeCatalog(games: GameRecord[]): void {
+  const tmpFile = `${CATALOG_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(games, null, 2), 'utf8');
+  fs.renameSync(tmpFile, CATALOG_FILE);
+}
+
+const DEFAULT_SITE_SETTINGS: SiteSettings = {
+  telegramUrl: 'https://t.me/gamesmohamed1',
+  supportUrl: '',
+  supportNote: '',
+  telegramClicks: 0,
+};
+
+function readSiteSettings(): SiteSettings {
+  try {
+    if (!fs.existsSync(SETTINGS_FILE)) return { ...DEFAULT_SITE_SETTINGS };
+    const raw = fs.readFileSync(SETTINGS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<SiteSettings>;
+    return {
+      telegramUrl:
+        typeof parsed.telegramUrl === 'string' && parsed.telegramUrl.trim()
+          ? parsed.telegramUrl.trim()
+          : DEFAULT_SITE_SETTINGS.telegramUrl,
+      supportUrl: typeof parsed.supportUrl === 'string' ? parsed.supportUrl.trim() : '',
+      supportNote: typeof parsed.supportNote === 'string' ? parsed.supportNote.trim() : '',
+      telegramClicks: Math.max(0, Number(parsed.telegramClicks) || 0),
+    };
+  } catch {
+    return { ...DEFAULT_SITE_SETTINGS };
+  }
+}
+
+function writeSiteSettings(settings: SiteSettings): void {
+  const tmpFile = `${SETTINGS_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(settings, null, 2), 'utf8');
+  fs.renameSync(tmpFile, SETTINGS_FILE);
+}
+
+function readAds(): GameAdRecord[] {
+  try {
+    if (!fs.existsSync(ADS_FILE)) return [];
+    const raw = fs.readFileSync(ADS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as GameAdRecord[]).map((ad) => ({
+      ...ad,
+      placement: ad.placement === 'player_banner' ? 'player_banner' : 'player_overlay',
+      active: Boolean(ad.active),
+      impressions: Math.max(0, Number(ad.impressions) || 0),
+      clicks: Math.max(0, Number(ad.clicks) || 0),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function writeAds(ads: GameAdRecord[]): void {
+  const tmpFile = `${ADS_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(ads, null, 2), 'utf8');
+  fs.renameSync(tmpFile, ADS_FILE);
+}
+
+function makeResourceId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function detectImageExtension(file: Express.Multer.File): string | null {
+  const buf = file.buffer;
+  if (!buf || buf.length < 12) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return '.png';
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return '.jpg';
+  }
+  // GIF: 47 49 46 38
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return '.gif';
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return '.webp';
+  }
+  // BMP: 42 4D
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return '.bmp';
+  }
+  // ICO: 00 00 01 00
+  if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) {
+    return '.ico';
+  }
+  // AVIF / HEIC ISO BMFF: ....ftyp
+  if (buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
+    const brand = buf.subarray(8, 12).toString('ascii').toLowerCase();
+    if (brand.startsWith('avi')) return '.avif';
+    if (brand.startsWith('hei') || brand.startsWith('mif')) return '.heic';
+  }
+
+  return null;
+}
+
+function extractValidatedZip(
+  zipBuffer: Buffer,
+  targetDir: string
+): {
+  entryHtmlPath: string;
+  fileCount: number;
+  totalUncompressedBytes: number;
+} {
+  let zip: AdmZip;
+  try {
+    zip = new AdmZip(zipBuffer);
+  } catch {
+    throw new Error('INVALID_ZIP_ARCHIVE');
+  }
+
+  const rawEntries = zip.getEntries();
+  const descriptors = rawEntries.map((entry) => ({
+    entryName: entry.entryName,
+    isDirectory: entry.isDirectory,
+    uncompressedSize: entry.header.size,
+  }));
+
+  const inspection = inspectZipEntries(descriptors);
+  if (!inspection.valid || !inspection.entryHtmlPath) {
+    const err = new Error(inspection.errorAr || inspection.error || 'Invalid ZIP archive');
+    (err as Error & { statusCode?: number }).statusCode = 400;
+    throw err;
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  const stripPrefix = inspection.stripPrefix || '';
+  for (const entry of rawEntries) {
+    if (shouldIgnoreZipEntry(entry.entryName) || entry.isDirectory) {
+      continue;
+    }
+
+    let relPath = entry.entryName.replace(/\\/g, '/');
+    if (stripPrefix && relPath.startsWith(stripPrefix)) {
+      relPath = relPath.slice(stripPrefix.length);
+    }
+    if (!relPath) continue;
+
+    const destPath = resolveConfinedTargetPath(targetDir, relPath);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, entry.getData());
+  }
+
+  return {
+    entryHtmlPath: inspection.entryHtmlPath,
+    fileCount: inspection.fileCount,
+    totalUncompressedBytes: inspection.totalUncompressedBytes,
+  };
+}
+
+function extractOrSaveGamePackage(
+  file: Express.Multer.File,
+  targetDir: string
+): {
+  entryHtmlPath: string;
+  fileCount: number;
+  totalUncompressedBytes: number;
+} {
+  if (isLikelyZipBuffer(file.buffer)) {
+    return extractValidatedZip(file.buffer, targetDir);
+  }
+  if (isStandaloneHtmlFilename(file.originalname) && file.buffer.length > 0) {
+    const text = file.buffer.toString('utf8').trim();
+    if (!text) {
+      throw new Error('INVALID_ZIP_ARCHIVE');
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    const indexDest = resolveConfinedTargetPath(targetDir, 'index.html');
+    fs.writeFileSync(indexDest, file.buffer);
+    return {
+      entryHtmlPath: 'index.html',
+      fileCount: 1,
+      totalUncompressedBytes: file.buffer.length,
+    };
+  }
+  throw new Error('INVALID_ZIP_ARCHIVE');
+}
+
+function serveSandboxedStatic(targetRoot: string, req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+  // Inject safe storage fallback when serving HTML entry files to opaque-origin sandboxed iframes
+  try {
+    const cleanRel = decodeURIComponent((req.path || '/').replace(/^\/+/, '')) || 'index.html';
+    const candidate = resolveConfinedTargetPath(targetRoot, cleanRel);
+    let htmlFile: string | null = null;
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile() && /\.(html|htm)$/i.test(candidate)) {
+      htmlFile = candidate;
+    } else if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+      const idx = resolveConfinedTargetPath(candidate, 'index.html');
+      if (fs.existsSync(idx) && fs.statSync(idx).isFile()) {
+        htmlFile = idx;
+      }
+    }
+    if (htmlFile) {
+      const html = fs.readFileSync(htmlFile, 'utf8');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(injectSandboxStorageShim(html));
+      return;
+    }
+  } catch {
+    // Fall back cleanly to express.static
+  }
+
+  express.static(targetRoot, { index: 'index.html' })(req, res, next);
+}
+
+function cleanupOldPreviews(): void {
+  try {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    const entries = fs.readdirSync(PREVIEWS_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = resolveConfinedTargetPath(PREVIEWS_DIR, entry.name);
+      const stat = fs.statSync(fullPath);
+      if (stat.mtimeMs < cutoff) {
+        fs.rmSync(fullPath, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+interface AuthenticatedRequest extends Request {
+  adminSub?: string;
+}
+
+function resolveAdminSession(req: Request): SessionPayload | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return null;
+  }
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) return null;
+
+  return verifySignedToken<SessionPayload>(token);
+}
+
+async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const session = await resolveAdminSession(req);
+  if (!session) {
+    res.status(401).json({
+      error: 'Admin authentication required.',
+      errorAr: 'يجب تسجيل الدخول كمسؤول لإجراء هذه العملية.',
+    });
+    return;
+  }
+  req.adminSub = session.sub;
+  next();
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: GAME_LIMITS.MAX_ZIP_SIZE_BYTES,
+    files: 2,
+  },
+});
+
+function handleUploadMiddleware(
+  fields: multer.Field[]
+): (req: Request, res: Response, next: NextFunction) => void {
+  const middleware = upload.fields(fields);
+  return (req: Request, res: Response, next: NextFunction) => {
+    middleware(req, res, (err: unknown) => {
+      if (!err) {
+        next();
+        return;
+      }
+      if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({
+            error: 'Uploaded file exceeds the 50 MB size limit.',
+            errorAr: 'حجم الملف المرفوع يتجاوز الحد الأقصى المسموح به (50 ميجابايت).',
+          });
+          return;
+        }
+        res.status(400).json({
+          error: err.message,
+          errorAr: 'حدث خطأ أثناء استقبال الملفات المرفوعة.',
+        });
+        return;
+      }
+      res.status(400).json({
+        error: 'Upload failed.',
+        errorAr: 'فشل رفع الملف.',
+      });
+    });
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+
+  // Serve uploaded game cover images safely
+  app.use('/storage/covers', (_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    next();
+  }, express.static(COVERS_DIR));
+
+  // Serve uploaded game ad images safely
+  app.use('/storage/ads', (_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    next();
+  }, express.static(ADS_DIR));
+
+  // Sandboxed static serving for temporary previews
+  app.use('/sandbox/previews/:previewId', (req, res, next) => {
+    const { previewId } = req.params;
+    if (!isValidResourceId(previewId)) {
+      res.status(400).send('Invalid preview identifier');
+      return;
+    }
+    const targetRoot = resolveConfinedTargetPath(PREVIEWS_DIR, previewId);
+    if (!fs.existsSync(targetRoot)) {
+      res.status(404).send('Preview expired or not found');
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    serveSandboxedStatic(targetRoot, req, res, next);
+  });
+
+  // Sandboxed static serving for published games (or hidden games with signed preview token)
+  app.use('/sandbox/games/:gameId', (req, res, next) => {
+    const { gameId } = req.params;
+    if (!isValidResourceId(gameId)) {
+      res.status(400).send('Invalid game identifier');
+      return;
+    }
+
+    const catalog = readCatalog();
+    const game = catalog.find((g) => g.id === gameId);
+    if (!game) {
+      res.status(404).send('Game not found');
+      return;
+    }
+
+    if (game.status !== 'published') {
+      const tokenParam = typeof req.query.previewToken === 'string' ? req.query.previewToken : '';
+      const verified = verifySignedToken<{ gameId: string; exp: number }>(tokenParam);
+      if (!verified || verified.gameId !== gameId) {
+        res.status(403).send('This game is currently hidden.');
+        return;
+      }
+    }
+
+    const targetRoot = resolveConfinedTargetPath(GAMES_DIR, gameId);
+    if (!fs.existsSync(targetRoot)) {
+      res.status(404).send('Game package missing');
+      return;
+    }
+
+    serveSandboxedStatic(targetRoot, req, res, next);
+  });
+
+  // --- Admin Auth Endpoints (Password Only) ---
+  app.get('/api/admin/auth/status', (req, res) => {
+    const envPassSet = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
+    const stored = readAdminCreds();
+    const mode = envPassSet ? 'env' : stored ? 'claimed' : 'unconfigured';
+    const session = resolveAdminSession(req);
+    res.json({
+      configured: mode !== 'unconfigured',
+      mode,
+      authenticated: Boolean(session),
+      authMethod: session ? session.method : null,
+    });
+  });
+
+  app.post('/api/admin/auth/setup', (req, res) => {
+    const envPassSet = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
+    if (envPassSet || readAdminCreds()) {
+      res.status(409).json({
+        error: 'Admin password is already configured.',
+        errorAr: 'كلمة مرور الإدارة مُعدة بالفعل.',
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({
+        error: 'Password must be between 6 and 128 characters.',
+        errorAr: 'يجب أن تكون كلمة المرور بين 6 و 128 حرفًا.',
+      });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPassword(password, salt);
+    const record: AdminCredentialStore = {
+      salt,
+      hash,
+      createdAt: new Date().toISOString(),
+    };
+    const tmp = `${ADMIN_AUTH_FILE}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(record, null, 2), 'utf8');
+    fs.renameSync(tmp, ADMIN_AUTH_FILE);
+
+    const session = createAdminSession('local-admin');
+    res.status(201).json(session);
+  });
+
+  app.post('/api/admin/auth/login', (req, res) => {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      res.status(400).json({
+        error: 'Password is required.',
+        errorAr: 'يرجى إدخال كلمة المرور.',
+      });
+      return;
+    }
+
+    if (!verifyEnvOrStoredPassword(password)) {
+      res.status(401).json({
+        error: 'Incorrect admin password.',
+        errorAr: 'كلمة المرور غير صحيحة.',
+      });
+      return;
+    }
+
+    res.json(createAdminSession('local-admin'));
+  });
+
+  app.post('/api/admin/auth/logout', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      const verified = verifySignedToken<SessionPayload>(token);
+      if (verified?.jti) {
+        revokedTokens.add(verified.jti);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Public Catalog Endpoints ---
+  app.get('/api/games', (_req, res) => {
+    const games = readCatalog()
+      .filter((g) => g.status === 'published')
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    res.json({ games });
+  });
+
+  app.get('/api/games/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id', errorAr: 'معرف اللعبة غير صالح.' });
+      return;
+    }
+    const game = readCatalog().find((g) => g.id === id);
+    if (!game) {
+      res.status(404).json({ error: 'Game not found', errorAr: 'اللعبة غير موجودة.' });
+      return;
+    }
+    if (game.status !== 'published') {
+      const session = await resolveAdminSession(req);
+      if (!session) {
+        res.status(404).json({ error: 'Game not found', errorAr: 'اللعبة غير متاحة.' });
+        return;
+      }
+    }
+    res.json({ game });
+  });
+
+  app.post('/api/games/:id/play', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id' });
+      return;
+    }
+    const games = readCatalog();
+    const idx = games.findIndex((g) => g.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Game not found' });
+      return;
+    }
+    games[idx] = {
+      ...games[idx],
+      playsCount: (games[idx].playsCount || 0) + 1,
+    };
+    writeCatalog(games);
+    res.json({ playsCount: games[idx].playsCount });
+  });
+
+  app.post('/api/games/:id/like', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id' });
+      return;
+    }
+    const action = req.body?.action === 'unlike' ? 'unlike' : 'like';
+    const games = readCatalog();
+    const idx = games.findIndex((g) => g.id === id);
+    if (idx === -1 || games[idx].status !== 'published') {
+      res.status(404).json({ error: 'Game not found' });
+      return;
+    }
+    const currentLikes = Math.max(0, Number(games[idx].likesCount) || 0);
+    const nextLikes = action === 'unlike' ? Math.max(0, currentLikes - 1) : currentLikes + 1;
+    games[idx] = {
+      ...games[idx],
+      likesCount: nextLikes,
+    };
+    writeCatalog(games);
+    res.json({ likesCount: nextLikes });
+  });
+
+  // --- Protected Admin Endpoints ---
+  app.get('/api/admin/games', requireAdmin, (_req, res) => {
+    const games = readCatalog().sort((a, b) => a.sortOrder - b.sortOrder);
+    const enriched = games.map((g) => {
+      if (g.status === 'hidden') {
+        const previewToken = signToken({
+          gameId: g.id,
+          exp: Date.now() + PREVIEW_TOKEN_TTL_MS,
+        });
+        return {
+          ...g,
+          adminPreviewUrl: `${g.entryUrl}?previewToken=${encodeURIComponent(previewToken)}`,
+        };
+      }
+      return g;
+    });
+    res.json({ games: enriched });
+  });
+
+  // Preview ZIP before publishing
+  app.post(
+    '/api/admin/preview',
+    requireAdmin,
+    handleUploadMiddleware([{ name: 'gameZip', maxCount: 1 }]),
+    (req, res) => {
+      cleanupOldPreviews();
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const zipFile = files?.gameZip?.[0];
+      if (!zipFile) {
+        res.status(400).json({
+          error: 'Please select a ZIP file to preview.',
+          errorAr: 'يرجى اختيار ملف ZIP للمعاينة.',
+        });
+        return;
+      }
+
+      const previewId = makeResourceId('prev');
+      const targetDir = resolveConfinedTargetPath(PREVIEWS_DIR, previewId);
+
+      try {
+        const extracted = extractOrSaveGamePackage(zipFile, targetDir);
+        const entryUrl = `/sandbox/previews/${previewId}/${extracted.entryHtmlPath}`;
+        res.json({
+          previewId,
+          previewUrl: entryUrl,
+          entryHtmlPath: extracted.entryHtmlPath,
+          zipFileName: zipFile.originalname,
+          zipSizeBytes: zipFile.size,
+          fileCount: extracted.fileCount,
+        });
+      } catch (err) {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+        const message = err instanceof Error ? err.message : 'Invalid ZIP file';
+        res.status(400).json({
+          error:
+            message === 'INVALID_ZIP_ARCHIVE'
+              ? 'Corrupted or invalid game package. Upload a valid .zip or .html file.'
+              : message,
+          errorAr:
+            message === 'INVALID_ZIP_ARCHIVE'
+              ? 'ملف اللعبة غير صالح. يرجى رفع أرشيف ZIP يحتوي على index.html أو ملف .html صالح.'
+              : message,
+        });
+      }
+    }
+  );
+
+  // Create and publish (or save hidden) a new game
+  app.post(
+    '/api/admin/games',
+    requireAdmin,
+    handleUploadMiddleware([
+      { name: 'coverImage', maxCount: 1 },
+      { name: 'gameZip', maxCount: 1 },
+    ]),
+    (req: AuthenticatedRequest, res) => {
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+      const category = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
+      const requestedStatus = req.body?.status === 'hidden' ? 'hidden' : 'published';
+      const orientation = normalizeGameOrientation(req.body?.orientation);
+      const deviceCompatibility = normalizeDeviceCompatibility(
+        req.body?.deviceCompatibility
+      );
+      const previewId = typeof req.body?.previewId === 'string' ? req.body.previewId.trim() : '';
+
+      const metaValidation = validateGameMetadata({ title, description, category });
+      if (!metaValidation.valid) {
+        res.status(400).json({
+          error: `Validation failed: ${metaValidation.errorCode}`,
+          errorAr: 'يرجى التحقق من اسم اللعبة والوصف والتصنيف.',
+        });
+        return;
+      }
+
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const coverFile = files?.coverImage?.[0];
+      const zipFile = files?.gameZip?.[0];
+
+      if (!coverFile) {
+        res.status(400).json({
+          error: 'Cover image is required.',
+          errorAr: 'يرجى رفع صورة غلاف اللعبة.',
+        });
+        return;
+      }
+
+      if (coverFile.size > GAME_LIMITS.MAX_COVER_SIZE_BYTES) {
+        res.status(413).json({
+          error: 'Cover image must be 10 MB or smaller.',
+          errorAr: 'حجم صورة الغلاف يجب ألا يتجاوز 10 ميجابايت.',
+        });
+        return;
+      }
+
+      const coverExt = detectImageExtension(coverFile);
+      if (!coverExt) {
+        res.status(400).json({
+          error: 'Unsupported cover image format. Use PNG, JPG, WebP, or GIF.',
+          errorAr: 'صيغة صورة الغلاف غير مدعومة. استخدم PNG أو JPG أو WebP.',
+        });
+        return;
+      }
+
+      const gameId = makeResourceId('game');
+      const coverFilename = `${gameId}${coverExt}`;
+      const coverDest = resolveConfinedTargetPath(COVERS_DIR, coverFilename);
+      const gameDestDir = resolveConfinedTargetPath(GAMES_DIR, gameId);
+
+      try {
+        let entryHtmlPath = 'index.html';
+        let zipFileName = 'game.zip';
+        let zipSizeBytes = 0;
+        let fileCount = 1;
+
+        if (zipFile) {
+          const extracted = extractOrSaveGamePackage(zipFile, gameDestDir);
+          entryHtmlPath = extracted.entryHtmlPath;
+          zipFileName = zipFile.originalname;
+          zipSizeBytes = zipFile.size;
+          fileCount = extracted.fileCount;
+        } else if (previewId && isValidResourceId(previewId)) {
+          const previewDir = resolveConfinedTargetPath(PREVIEWS_DIR, previewId);
+          if (!fs.existsSync(previewDir)) {
+            res.status(400).json({
+              error: 'Preview package expired. Please select the game file again.',
+              errorAr: 'انتهت صلاحية المعاينة المؤقتة. يرجى إعادة رفع ملف اللعبة.',
+            });
+            return;
+          }
+          fs.cpSync(previewDir, gameDestDir, { recursive: true });
+          fs.rmSync(previewDir, { recursive: true, force: true });
+          entryHtmlPath =
+            typeof req.body?.entryHtmlPath === 'string' && req.body.entryHtmlPath.trim()
+              ? req.body.entryHtmlPath.replace(/\\/g, '/').replace(/^\/+/, '')
+              : 'index.html';
+          zipFileName =
+            typeof req.body?.zipFileName === 'string' && req.body.zipFileName
+              ? req.body.zipFileName.slice(0, 255)
+              : 'game.zip';
+          zipSizeBytes = Math.max(0, Number(req.body?.zipSizeBytes) || 0);
+          fileCount = Math.max(1, Number(req.body?.fileCount) || 1);
+        } else {
+          res.status(400).json({
+            error: 'HTML5 game ZIP archive is required.',
+            errorAr: 'يرجى رفع ملف اللعبة بصيغة ZIP.',
+          });
+          return;
+        }
+
+        // Verify entryHtmlPath stays confined inside gameDestDir
+        const entryFileOnDisk = resolveConfinedTargetPath(gameDestDir, entryHtmlPath);
+        if (!fs.existsSync(entryFileOnDisk)) {
+          throw new Error('Entry index.html missing after extraction.');
+        }
+
+        fs.writeFileSync(coverDest, coverFile.buffer);
+
+        const catalog = readCatalog();
+        const maxOrder = catalog.reduce((acc, g) => Math.max(acc, g.sortOrder || 0), 0);
+        const now = new Date().toISOString();
+
+        const newGame: GameRecord = {
+          id: gameId,
+          title,
+          description,
+          category: category as GameCategory,
+          coverUrl: `/storage/covers/${coverFilename}`,
+          entryUrl: `/sandbox/games/${gameId}/${entryHtmlPath}`,
+          zipFileName,
+          zipSizeBytes,
+          fileCount,
+          status: requestedStatus,
+          orientation,
+          deviceCompatibility,
+          sortOrder: catalog.length === 0 ? 0 : maxOrder + 1,
+          playsCount: 0,
+          likesCount: 0,
+          ownerUid: req.adminSub || 'local-admin',
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        catalog.push(newGame);
+        writeCatalog(catalog);
+
+        res.status(201).json({ game: newGame });
+      } catch (err) {
+        fs.rmSync(coverDest, { force: true });
+        fs.rmSync(gameDestDir, { recursive: true, force: true });
+        const message = err instanceof Error ? err.message : 'Failed to publish game';
+        res.status(400).json({
+          error: message === 'INVALID_ZIP_ARCHIVE' ? 'Corrupted or invalid ZIP file.' : message,
+          errorAr:
+            message === 'INVALID_ZIP_ARCHIVE'
+              ? 'ملف ZIP تالف أو غير صالح.'
+              : message,
+        });
+      }
+    }
+  );
+
+  // Reorder games
+  app.post('/api/admin/games/reorder', requireAdmin, (req, res) => {
+    const orderedIds = req.body?.orderedIds;
+    if (!Array.isArray(orderedIds) || orderedIds.some((id) => typeof id !== 'string')) {
+      res.status(400).json({ error: 'orderedIds array is required.' });
+      return;
+    }
+    const orderMap = new Map<string, number>();
+    orderedIds.forEach((id, idx) => orderMap.set(id, idx));
+
+    const now = new Date().toISOString();
+    const updated = readCatalog().map((g) => {
+      const nextOrder = orderMap.get(g.id);
+      if (typeof nextOrder === 'number') {
+        return { ...g, sortOrder: nextOrder, updatedAt: now };
+      }
+      return g;
+    });
+    writeCatalog(updated);
+    res.json({ games: updated.sort((a, b) => a.sortOrder - b.sortOrder) });
+  });
+
+  // Update game details, status, cover image, or replace ZIP
+  app.patch(
+    '/api/admin/games/:id',
+    requireAdmin,
+    handleUploadMiddleware([
+      { name: 'coverImage', maxCount: 1 },
+      { name: 'gameZip', maxCount: 1 },
+    ]),
+    (req, res) => {
+      const { id } = req.params;
+      if (!isValidResourceId(id)) {
+        res.status(400).json({ error: 'Invalid game id', errorAr: 'معرف اللعبة غير صالح.' });
+        return;
+      }
+
+      const catalog = readCatalog();
+      const idx = catalog.findIndex((g) => g.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Game not found', errorAr: 'اللعبة غير موجودة.' });
+        return;
+      }
+
+      const existing = catalog[idx];
+      const nextTitle =
+        typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+      const nextDescription =
+        typeof req.body?.description === 'string'
+          ? req.body.description.trim()
+          : existing.description;
+      const nextCategory =
+        typeof req.body?.category === 'string'
+          ? req.body.category.trim()
+          : existing.category;
+      const nextStatus: GameStatus =
+        req.body?.status === 'hidden' || req.body?.status === 'published'
+          ? req.body.status
+          : existing.status;
+      const nextOrientation =
+        typeof req.body?.orientation === 'string'
+          ? normalizeGameOrientation(req.body.orientation)
+          : normalizeGameOrientation(existing.orientation);
+      const nextDeviceCompatibility =
+        typeof req.body?.deviceCompatibility === 'string'
+          ? normalizeDeviceCompatibility(req.body.deviceCompatibility)
+          : normalizeDeviceCompatibility(existing.deviceCompatibility);
+
+      const metaValidation = validateGameMetadata({
+        title: nextTitle,
+        description: nextDescription,
+        category: nextCategory,
+      });
+      if (!metaValidation.valid) {
+        res.status(400).json({
+          error: `Validation failed: ${metaValidation.errorCode}`,
+          errorAr: 'يرجى التحقق من صحة البيانات المدخلة.',
+        });
+        return;
+      }
+
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const coverFile = files?.coverImage?.[0];
+      const zipFile = files?.gameZip?.[0];
+
+      let nextCoverUrl = existing.coverUrl;
+      let nextEntryUrl = existing.entryUrl;
+      let nextZipFileName = existing.zipFileName;
+      let nextZipSizeBytes = existing.zipSizeBytes;
+      let nextFileCount = existing.fileCount;
+
+      try {
+        if (coverFile) {
+          if (coverFile.size > GAME_LIMITS.MAX_COVER_SIZE_BYTES) {
+            res.status(413).json({
+              error: 'Cover image exceeds 10 MB limit.',
+              errorAr: 'حجم صورة الغلاف يتجاوز 10 ميجابايت.',
+            });
+            return;
+          }
+          const ext = detectImageExtension(coverFile);
+          if (!ext) {
+            res.status(400).json({
+              error: 'Unsupported cover image format.',
+              errorAr: 'صيغة صورة الغلاف غير مدعومة.',
+            });
+            return;
+          }
+          const newCoverFilename = `${id}_${Date.now().toString(36)}${ext}`;
+          const newCoverDest = resolveConfinedTargetPath(COVERS_DIR, newCoverFilename);
+          fs.writeFileSync(newCoverDest, coverFile.buffer);
+
+          // Remove previous local cover if it exists inside COVERS_DIR
+          if (existing.coverUrl.startsWith('/storage/covers/')) {
+            const oldName = existing.coverUrl.slice('/storage/covers/'.length);
+            if (oldName) {
+              try {
+                fs.rmSync(resolveConfinedTargetPath(COVERS_DIR, oldName), { force: true });
+              } catch {
+                // Ignore cleanup failure
+              }
+            }
+          }
+          nextCoverUrl = `/storage/covers/${newCoverFilename}`;
+        }
+
+        if (zipFile) {
+          const stagingDir = resolveConfinedTargetPath(PREVIEWS_DIR, makeResourceId('stage'));
+          try {
+            const extracted = extractOrSaveGamePackage(zipFile, stagingDir);
+            const gameDestDir = resolveConfinedTargetPath(GAMES_DIR, id);
+            fs.rmSync(gameDestDir, { recursive: true, force: true });
+            fs.cpSync(stagingDir, gameDestDir, { recursive: true });
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+
+            nextEntryUrl = `/sandbox/games/${id}/${extracted.entryHtmlPath}`;
+            nextZipFileName = zipFile.originalname;
+            nextZipSizeBytes = zipFile.size;
+            nextFileCount = extracted.fileCount;
+          } catch (err) {
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+            throw err;
+          }
+        }
+
+        const updatedGame: GameRecord = {
+          ...existing,
+          title: nextTitle,
+          description: nextDescription,
+          category: nextCategory as GameCategory,
+          coverUrl: nextCoverUrl,
+          entryUrl: nextEntryUrl,
+          zipFileName: nextZipFileName,
+          zipSizeBytes: nextZipSizeBytes,
+          fileCount: nextFileCount,
+          status: nextStatus,
+          orientation: nextOrientation,
+          deviceCompatibility: nextDeviceCompatibility,
+          updatedAt: new Date().toISOString(),
+        };
+
+        catalog[idx] = updatedGame;
+        writeCatalog(catalog);
+        res.json({ game: updatedGame });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Update failed';
+        res.status(400).json({
+          error: message === 'INVALID_ZIP_ARCHIVE' ? 'Corrupted or invalid ZIP file.' : message,
+          errorAr:
+            message === 'INVALID_ZIP_ARCHIVE'
+              ? 'ملف ZIP تالف أو غير صالح.'
+              : message,
+        });
+      }
+    }
+  );
+
+  // Delete game & clean up stored assets
+  app.delete('/api/admin/games/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id', errorAr: 'معرف اللعبة غير صالح.' });
+      return;
+    }
+
+    const catalog = readCatalog();
+    const target = catalog.find((g) => g.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Game not found', errorAr: 'اللعبة غير موجودة.' });
+      return;
+    }
+
+    const nextCatalog = catalog.filter((g) => g.id !== id);
+    writeCatalog(nextCatalog);
+
+    // Clean up extracted game folder and cover image
+    try {
+      fs.rmSync(resolveConfinedTargetPath(GAMES_DIR, id), { recursive: true, force: true });
+    } catch {
+      // Non-fatal
+    }
+    if (target.coverUrl.startsWith('/storage/covers/')) {
+      const oldName = target.coverUrl.slice('/storage/covers/'.length);
+      if (oldName) {
+        try {
+          fs.rmSync(resolveConfinedTargetPath(COVERS_DIR, oldName), { force: true });
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    res.json({ ok: true, id });
+  });
+
+  // --- Site Settings (Telegram / Support) & Game Ads ---
+  app.get('/api/settings', (_req, res) => {
+    res.json({ settings: readSiteSettings() });
+  });
+
+  app.post('/api/telegram/click', (_req, res) => {
+    const settings = readSiteSettings();
+    const updated: SiteSettings = {
+      ...settings,
+      telegramClicks: (settings.telegramClicks || 0) + 1,
+    };
+    writeSiteSettings(updated);
+    res.json({ telegramClicks: updated.telegramClicks });
+  });
+
+  app.patch('/api/admin/settings', requireAdmin, (req, res) => {
+    const current = readSiteSettings();
+    const rawTelegram =
+      typeof req.body?.telegramUrl === 'string' ? req.body.telegramUrl.trim() : current.telegramUrl;
+    const rawSupportUrl =
+      typeof req.body?.supportUrl === 'string' ? req.body.supportUrl.trim() : current.supportUrl;
+    const rawSupportNote =
+      typeof req.body?.supportNote === 'string'
+        ? req.body.supportNote.trim().slice(0, 400)
+        : current.supportNote;
+
+    if (rawTelegram && !isSafeActionUrl(rawTelegram)) {
+      res.status(400).json({
+        error: 'Invalid Telegram URL.',
+        errorAr: 'رابط تيليجرام غير صالح. استخدم https:// أو tg://',
+      });
+      return;
+    }
+    if (rawSupportUrl && !isSafeActionUrl(rawSupportUrl)) {
+      res.status(400).json({
+        error: 'Invalid Support URL.',
+        errorAr: 'رابط الدعم غير صالح. استخدم https:// أو mailto:',
+      });
+      return;
+    }
+
+    const updated: SiteSettings = {
+      ...current,
+      telegramUrl: rawTelegram || DEFAULT_SITE_SETTINGS.telegramUrl,
+      supportUrl: rawSupportUrl,
+      supportNote: rawSupportNote,
+    };
+    writeSiteSettings(updated);
+    res.json({ settings: updated });
+  });
+
+  app.get('/api/ads', (_req, res) => {
+    const ads = readAds().filter((ad) => ad.active);
+    res.json({ ads });
+  });
+
+  app.post('/api/ads/:id/impression', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid ad id' });
+      return;
+    }
+    const ads = readAds();
+    const idx = ads.findIndex((a) => a.id === id);
+    if (idx === -1 || !ads[idx].active) {
+      res.status(404).json({ error: 'Ad not found' });
+      return;
+    }
+    ads[idx] = { ...ads[idx], impressions: ads[idx].impressions + 1 };
+    writeAds(ads);
+    res.json({ impressions: ads[idx].impressions });
+  });
+
+  app.post('/api/ads/:id/click', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid ad id' });
+      return;
+    }
+    const ads = readAds();
+    const idx = ads.findIndex((a) => a.id === id);
+    if (idx === -1 || !ads[idx].active) {
+      res.status(404).json({ error: 'Ad not found' });
+      return;
+    }
+    ads[idx] = { ...ads[idx], clicks: ads[idx].clicks + 1 };
+    writeAds(ads);
+    res.json({ clicks: ads[idx].clicks });
+  });
+
+  app.get('/api/admin/ads', requireAdmin, (_req, res) => {
+    res.json({ ads: readAds() });
+  });
+
+  app.post(
+    '/api/admin/ads',
+    requireAdmin,
+    handleUploadMiddleware([{ name: 'adImage', maxCount: 1 }]),
+    (req, res) => {
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+      const description =
+        typeof req.body?.description === 'string'
+          ? req.body.description.trim().slice(0, 300)
+          : '';
+      const targetUrl =
+        typeof req.body?.targetUrl === 'string' ? req.body.targetUrl.trim() : '';
+      const placement: AdPlacement =
+        req.body?.placement === 'player_banner' ? 'player_banner' : 'player_overlay';
+      const active = req.body?.active !== 'false' && req.body?.active !== false;
+
+      if (!title) {
+        res.status(400).json({
+          error: 'Ad title is required.',
+          errorAr: 'يرجى إدخال عنوان الإعلان.',
+        });
+        return;
+      }
+      if (!targetUrl || !isSafeActionUrl(targetUrl)) {
+        res.status(400).json({
+          error: 'Valid target URL or game link is required.',
+          errorAr: 'يرجى إدخال رابط لعبة أو رابط ويب صالح للإعلان.',
+        });
+        return;
+      }
+
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const adImage = files?.adImage?.[0];
+      if (!adImage) {
+        res.status(400).json({
+          error: 'Ad square image (1:1) is required.',
+          errorAr: 'يرجى رفع صورة الإعلان (1:1).',
+        });
+        return;
+      }
+
+      if (adImage.size > GAME_LIMITS.MAX_COVER_SIZE_BYTES) {
+        res.status(413).json({
+          error: 'Ad image exceeds size limit.',
+          errorAr: 'حجم صورة الإعلان يتجاوز الحد الأقصى المسموح.',
+        });
+        return;
+      }
+
+      const ext = detectImageExtension(adImage);
+      if (!ext) {
+        res.status(400).json({
+          error: 'Unsupported ad image format.',
+          errorAr: 'صيغة صورة الإعلان غير مدعومة.',
+        });
+        return;
+      }
+
+      const adId = makeResourceId('ad');
+      const fileName = `${adId}${ext}`;
+      const dest = resolveConfinedTargetPath(ADS_DIR, fileName);
+      fs.writeFileSync(dest, adImage.buffer);
+
+      const newAd: GameAdRecord = {
+        id: adId,
+        title,
+        description,
+        imageUrl: `/storage/ads/${fileName}`,
+        targetUrl,
+        placement,
+        active,
+        impressions: 0,
+        clicks: 0,
+        createdAt: new Date().toISOString(),
+      };
+
+      const ads = readAds();
+      ads.unshift(newAd);
+      writeAds(ads);
+      res.status(201).json({ ad: newAd });
+    }
+  );
+
+  app.patch('/api/admin/ads/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid ad id' });
+      return;
+    }
+    const ads = readAds();
+    const idx = ads.findIndex((a) => a.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Ad not found' });
+      return;
+    }
+    const existing = ads[idx];
+    const nextActive =
+      typeof req.body?.active === 'boolean' ? req.body.active : existing.active;
+    const nextPlacement: AdPlacement =
+      req.body?.placement === 'player_banner' || req.body?.placement === 'player_overlay'
+        ? req.body.placement
+        : existing.placement;
+
+    ads[idx] = {
+      ...existing,
+      active: nextActive,
+      placement: nextPlacement,
+    };
+    writeAds(ads);
+    res.json({ ad: ads[idx] });
+  });
+
+  app.delete('/api/admin/ads/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid ad id' });
+      return;
+    }
+    const ads = readAds();
+    const target = ads.find((a) => a.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Ad not found' });
+      return;
+    }
+    writeAds(ads.filter((a) => a.id !== id));
+    if (target.imageUrl.startsWith('/storage/ads/')) {
+      const oldName = target.imageUrl.slice('/storage/ads/'.length);
+      if (oldName) {
+        try {
+          fs.rmSync(resolveConfinedTargetPath(ADS_DIR, oldName), { force: true });
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+    res.json({ ok: true, id });
+  });
+
+  // Vite middleware in development, static dist in production
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found' });
+        return;
+      }
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`MO GAMES server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start MO GAMES server:', err);
+  process.exit(1);
+});
