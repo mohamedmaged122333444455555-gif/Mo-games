@@ -8,18 +8,29 @@ import multer from 'multer';
 import AdmZip from 'adm-zip';
 import dotenv from 'dotenv';
 import {
+  GAME_CATEGORIES,
   GAME_LIMITS,
+  VALID_CATEGORY_IDS,
+  VALID_REPORT_REASONS,
   isSafeActionUrl,
+  isSafeExternalGameUrl,
+  isValidCategoryId,
   isValidResourceId,
   normalizeDeviceCompatibility,
   normalizeGameOrientation,
+  slugifyCategoryId,
   validateGameMetadata,
 } from './src/types/game.ts';
 import type {
   AdPlacement,
+  CategoryDefinition,
   GameAdRecord,
   GameCategory,
   GameRecord,
+  GameReportReason,
+  GameReportRecord,
+  GameReportStatus,
+  GameSourceType,
   GameStatus,
   SiteSettings,
 } from './src/types/game.ts';
@@ -47,7 +58,9 @@ const ADS_DIR = path.resolve(STORAGE_ROOT, 'ads');
 const GAMES_DIR = path.resolve(STORAGE_ROOT, 'games');
 const PREVIEWS_DIR = path.resolve(STORAGE_ROOT, 'previews');
 const CATALOG_FILE = path.resolve(STORAGE_ROOT, 'games.json');
+const CATEGORIES_FILE = path.resolve(STORAGE_ROOT, 'categories.json');
 const ADS_FILE = path.resolve(STORAGE_ROOT, 'ads.json');
+const REPORTS_FILE = path.resolve(STORAGE_ROOT, 'reports.json');
 const SETTINGS_FILE = path.resolve(STORAGE_ROOT, 'settings.json');
 const ADMIN_AUTH_FILE = path.resolve(STORAGE_ROOT, 'admin-auth.json');
 
@@ -158,19 +171,67 @@ function verifyEnvOrStoredPassword(password: string): boolean {
   return computed.length === expected.length && crypto.timingSafeEqual(computed, expected);
 }
 
-// Atomic JSON file read/write for catalog
+// Atomic JSON file read/write for catalog & custom categories
+function readCustomCategories(): CategoryDefinition[] {
+  try {
+    if (!fs.existsSync(CATEGORIES_FILE)) return [];
+    const raw = fs.readFileSync(CATEGORIES_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>(VALID_CATEGORY_IDS);
+    const out: CategoryDefinition[] = [];
+    for (const item of parsed as Partial<CategoryDefinition>[]) {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
+      const labelAr = typeof item?.labelAr === 'string' ? item.labelAr.trim() : '';
+      const labelEn = typeof item?.labelEn === 'string' ? item.labelEn.trim() : labelAr;
+      if (!isValidCategoryId(id) || seen.has(id) || !labelAr) continue;
+      seen.add(id);
+      out.push({
+        id,
+        labelAr: labelAr.slice(0, GAME_LIMITS.MAX_CATEGORY_LABEL_LENGTH),
+        labelEn: (labelEn || labelAr).slice(0, GAME_LIMITS.MAX_CATEGORY_LABEL_LENGTH),
+        isCustom: true,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeCustomCategories(categories: CategoryDefinition[]): void {
+  const tmpFile = `${CATEGORIES_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(categories, null, 2), 'utf8');
+  fs.renameSync(tmpFile, CATEGORIES_FILE);
+}
+
+function readAllCategories(): CategoryDefinition[] {
+  return [...GAME_CATEGORIES, ...readCustomCategories()];
+}
+
 function readCatalog(): GameRecord[] {
   try {
     if (!fs.existsSync(CATALOG_FILE)) return [];
     const raw = fs.readFileSync(CATALOG_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return (parsed as GameRecord[]).map((g) => ({
+    return (parsed as GameRecord[]).map((g, idx) => ({
       ...g,
+      sourceType:
+        g.sourceType === 'url' || /^https?:\/\//i.test(String(g.entryUrl || ''))
+          ? 'url'
+          : 'zip',
+      sortOrder: Number.isFinite(Number(g.sortOrder)) ? Number(g.sortOrder) : idx,
       orientation: normalizeGameOrientation(g.orientation),
       deviceCompatibility: normalizeDeviceCompatibility(g.deviceCompatibility),
       playsCount: Math.max(0, Number(g.playsCount) || 0),
       likesCount: Math.max(0, Number(g.likesCount) || 0),
+      dislikesCount: Math.max(0, Number(g.dislikesCount) || 0),
+      impressionsCount: Math.max(0, Math.round(Number(g.impressionsCount) || 0)),
+      totalPlayDurationSec: Math.max(0, Math.round(Number(g.totalPlayDurationSec) || 0)),
+      playSessionsCount: Math.max(0, Math.round(Number(g.playSessionsCount) || 0)),
+      maxPlayDurationSec: Math.max(0, Math.round(Number(g.maxPlayDurationSec) || 0)),
+      reportsCount: Math.max(0, Math.round(Number(g.reportsCount) || 0)),
     }));
   } catch {
     return [];
@@ -181,6 +242,30 @@ function writeCatalog(games: GameRecord[]): void {
   const tmpFile = `${CATALOG_FILE}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(games, null, 2), 'utf8');
   fs.renameSync(tmpFile, CATALOG_FILE);
+}
+
+function readReports(): GameReportRecord[] {
+  try {
+    if (!fs.existsSync(REPORTS_FILE)) return [];
+    const raw = fs.readFileSync(REPORTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as GameReportRecord[]).map((r) => ({
+      ...r,
+      reason: VALID_REPORT_REASONS.includes(r.reason) ? r.reason : 'other',
+      details: typeof r.details === 'string' ? r.details : '',
+      deviceTarget: r.deviceTarget === 'mobile' ? 'mobile' : 'desktop',
+      status: r.status === 'resolved' ? 'resolved' : 'open',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function writeReports(reports: GameReportRecord[]): void {
+  const tmpFile = `${REPORTS_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(reports, null, 2), 'utf8');
+  fs.renameSync(tmpFile, REPORTS_FILE);
 }
 
 const DEFAULT_SITE_SETTINGS: SiteSettings = {
@@ -641,6 +726,10 @@ async function startServer() {
   });
 
   // --- Public Catalog Endpoints ---
+  app.get('/api/categories', (_req, res) => {
+    res.json({ categories: readAllCategories() });
+  });
+
   app.get('/api/games', (_req, res) => {
     const games = readCatalog()
       .filter((g) => g.status === 'published')
@@ -681,12 +770,53 @@ async function startServer() {
       res.status(404).json({ error: 'Game not found' });
       return;
     }
+    if (games[idx].status !== 'published') {
+      res.json({ playsCount: games[idx].playsCount || 0 });
+      return;
+    }
     games[idx] = {
       ...games[idx],
       playsCount: (games[idx].playsCount || 0) + 1,
     };
     writeCatalog(games);
     res.json({ playsCount: games[idx].playsCount });
+  });
+
+  app.post('/api/games/impressions', (req, res) => {
+    const rawIds = req.body?.gameIds;
+    if (!Array.isArray(rawIds)) {
+      res.status(400).json({ error: 'gameIds array is required' });
+      return;
+    }
+    const cleanIds = Array.from(
+      new Set(
+        rawIds
+          .filter((x): x is string => typeof x === 'string' && isValidResourceId(x))
+          .slice(0, 60)
+      )
+    );
+    if (cleanIds.length === 0) {
+      res.json({ updated: 0 });
+      return;
+    }
+
+    const idSet = new Set(cleanIds);
+    const games = readCatalog();
+    let updated = 0;
+    const nextGames = games.map((g) => {
+      if (g.status === 'published' && idSet.has(g.id)) {
+        updated += 1;
+        return {
+          ...g,
+          impressionsCount: Math.max(0, Number(g.impressionsCount) || 0) + 1,
+        };
+      }
+      return g;
+    });
+    if (updated > 0) {
+      writeCatalog(nextGames);
+    }
+    res.json({ updated });
   });
 
   app.post('/api/games/:id/like', (req, res) => {
@@ -696,6 +826,7 @@ async function startServer() {
       return;
     }
     const action = req.body?.action === 'unlike' ? 'unlike' : 'like';
+    const removeDislike = Boolean(req.body?.removeDislike);
     const games = readCatalog();
     const idx = games.findIndex((g) => g.id === id);
     if (idx === -1 || games[idx].status !== 'published') {
@@ -703,13 +834,151 @@ async function startServer() {
       return;
     }
     const currentLikes = Math.max(0, Number(games[idx].likesCount) || 0);
+    const currentDislikes = Math.max(0, Number(games[idx].dislikesCount) || 0);
     const nextLikes = action === 'unlike' ? Math.max(0, currentLikes - 1) : currentLikes + 1;
+    const nextDislikes =
+      action === 'like' && removeDislike
+        ? Math.max(0, currentDislikes - 1)
+        : currentDislikes;
     games[idx] = {
       ...games[idx],
       likesCount: nextLikes,
+      dislikesCount: nextDislikes,
     };
     writeCatalog(games);
-    res.json({ likesCount: nextLikes });
+    res.json({ likesCount: nextLikes, dislikesCount: nextDislikes });
+  });
+
+  app.post('/api/games/:id/dislike', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id' });
+      return;
+    }
+    const action = req.body?.action === 'undislike' ? 'undislike' : 'dislike';
+    const removeLike = Boolean(req.body?.removeLike);
+    const games = readCatalog();
+    const idx = games.findIndex((g) => g.id === id);
+    if (idx === -1 || games[idx].status !== 'published') {
+      res.status(404).json({ error: 'Game not found' });
+      return;
+    }
+    const currentLikes = Math.max(0, Number(games[idx].likesCount) || 0);
+    const currentDislikes = Math.max(0, Number(games[idx].dislikesCount) || 0);
+    const nextDislikes =
+      action === 'undislike' ? Math.max(0, currentDislikes - 1) : currentDislikes + 1;
+    const nextLikes =
+      action === 'dislike' && removeLike ? Math.max(0, currentLikes - 1) : currentLikes;
+    games[idx] = {
+      ...games[idx],
+      likesCount: nextLikes,
+      dislikesCount: nextDislikes,
+    };
+    writeCatalog(games);
+    res.json({ likesCount: nextLikes, dislikesCount: nextDislikes });
+  });
+
+  app.post('/api/games/:id/session', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id' });
+      return;
+    }
+    const rawDuration = Number(req.body?.durationSec);
+    if (!Number.isFinite(rawDuration) || rawDuration < 1) {
+      res.status(400).json({ error: 'Invalid durationSec' });
+      return;
+    }
+    const cleanDuration = Math.min(43_200, Math.max(1, Math.round(rawDuration)));
+
+    const games = readCatalog();
+    const idx = games.findIndex((g) => g.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Game not found' });
+      return;
+    }
+    if (games[idx].status !== 'published') {
+      res.json({
+        totalPlayDurationSec: games[idx].totalPlayDurationSec || 0,
+        playSessionsCount: games[idx].playSessionsCount || 0,
+        maxPlayDurationSec: games[idx].maxPlayDurationSec || 0,
+      });
+      return;
+    }
+
+    const totalPlayDurationSec =
+      Math.max(0, Number(games[idx].totalPlayDurationSec) || 0) + cleanDuration;
+    const playSessionsCount = Math.max(0, Number(games[idx].playSessionsCount) || 0) + 1;
+    const maxPlayDurationSec = Math.max(
+      Math.max(0, Number(games[idx].maxPlayDurationSec) || 0),
+      cleanDuration
+    );
+
+    games[idx] = {
+      ...games[idx],
+      totalPlayDurationSec,
+      playSessionsCount,
+      maxPlayDurationSec,
+    };
+    writeCatalog(games);
+
+    res.json({
+      totalPlayDurationSec,
+      playSessionsCount,
+      maxPlayDurationSec,
+    });
+  });
+
+  app.post('/api/games/:id/report', (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid game id', errorAr: 'معرف اللعبة غير صالح.' });
+      return;
+    }
+    const reason = String(req.body?.reason || '') as GameReportReason;
+    if (!VALID_REPORT_REASONS.includes(reason)) {
+      res.status(400).json({
+        error: 'Invalid report reason',
+        errorAr: 'يرجى اختيار سبب البلاغ.',
+      });
+      return;
+    }
+    const details =
+      typeof req.body?.details === 'string'
+        ? req.body.details.trim().slice(0, 500)
+        : '';
+    const deviceTarget = req.body?.deviceTarget === 'mobile' ? 'mobile' : 'desktop';
+
+    const games = readCatalog();
+    const idx = games.findIndex((g) => g.id === id);
+    if (idx === -1 || games[idx].status !== 'published') {
+      res.status(404).json({ error: 'Game not found', errorAr: 'اللعبة غير موجودة.' });
+      return;
+    }
+
+    const report: GameReportRecord = {
+      id: makeResourceId('rep'),
+      gameId: games[idx].id,
+      gameTitle: games[idx].title,
+      reason,
+      details,
+      deviceTarget,
+      status: 'open',
+      createdAt: new Date().toISOString(),
+    };
+
+    const reports = readReports();
+    reports.unshift(report);
+    writeReports(reports);
+
+    const nextReportsCount = Math.max(0, Number(games[idx].reportsCount) || 0) + 1;
+    games[idx] = {
+      ...games[idx],
+      reportsCount: nextReportsCount,
+    };
+    writeCatalog(games);
+
+    res.status(201).json({ report, reportsCount: nextReportsCount });
   });
 
   // --- Protected Admin Endpoints ---
@@ -779,7 +1048,92 @@ async function startServer() {
     }
   );
 
-  // Create and publish (or save hidden) a new game
+  // --- Protected Admin Categories Endpoints ---
+  app.post('/api/admin/categories', requireAdmin, (req, res) => {
+    const rawAr = typeof req.body?.labelAr === 'string' ? req.body.labelAr.trim() : '';
+    const rawEn = typeof req.body?.labelEn === 'string' ? req.body.labelEn.trim() : '';
+    const labelAr = rawAr.slice(0, GAME_LIMITS.MAX_CATEGORY_LABEL_LENGTH);
+    const labelEn = (rawEn || rawAr).slice(0, GAME_LIMITS.MAX_CATEGORY_LABEL_LENGTH);
+
+    if (!labelAr) {
+      res.status(400).json({
+        error: 'Category name is required.',
+        errorAr: 'يرجى إدخال اسم القائمة الجديدة.',
+      });
+      return;
+    }
+
+    const allExisting = readAllCategories();
+    const duplicateName = allExisting.some(
+      (c) =>
+        c.labelAr.trim().toLowerCase() === labelAr.toLowerCase() ||
+        (rawEn && c.labelEn.trim().toLowerCase() === rawEn.toLowerCase())
+    );
+    if (duplicateName) {
+      res.status(409).json({
+        error: 'A category with this name already exists.',
+        errorAr: 'توجد قائمة بنفس الاسم بالفعل.',
+      });
+      return;
+    }
+
+    const existingIds = new Set(allExisting.map((c) => c.id));
+    let id = slugifyCategoryId(rawEn || labelAr, 'cat');
+    if (existingIds.has(id)) {
+      id = `${id.slice(0, 36)}_${crypto.randomBytes(2).toString('hex')}`;
+    }
+
+    const newCat: CategoryDefinition = {
+      id,
+      labelAr,
+      labelEn,
+      isCustom: true,
+    };
+
+    const customList = readCustomCategories();
+    customList.push(newCat);
+    writeCustomCategories(customList);
+
+    res.status(201).json({
+      category: newCat,
+      categories: readAllCategories(),
+    });
+  });
+
+  app.delete('/api/admin/categories/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidCategoryId(id) || VALID_CATEGORY_IDS.includes(id)) {
+      res.status(400).json({
+        error: 'Default categories cannot be deleted.',
+        errorAr: 'لا يمكن حذف القوائم الأساسية الافتراضية.',
+      });
+      return;
+    }
+
+    const inUse = readCatalog().some((g) => g.category === id);
+    if (inUse) {
+      res.status(400).json({
+        error: 'Cannot delete a category assigned to existing games.',
+        errorAr: 'لا يمكن حذف القائمة لأنها مستخدمة في ألعاب حالية. غيّر تصنيف تلك الألعاب أولًا.',
+      });
+      return;
+    }
+
+    const customList = readCustomCategories();
+    const nextCustom = customList.filter((c) => c.id !== id);
+    if (nextCustom.length === customList.length) {
+      res.status(404).json({
+        error: 'Category not found.',
+        errorAr: 'القائمة غير موجودة.',
+      });
+      return;
+    }
+
+    writeCustomCategories(nextCustom);
+    res.json({ ok: true, categories: readAllCategories() });
+  });
+
+  // Create and publish (or save hidden) a new game (ZIP/HTML5 or External Website URL)
   app.post(
     '/api/admin/games',
     requireAdmin,
@@ -796,13 +1150,29 @@ async function startServer() {
       const deviceCompatibility = normalizeDeviceCompatibility(
         req.body?.deviceCompatibility
       );
+      const sourceType: GameSourceType = req.body?.sourceType === 'url' ? 'url' : 'zip';
+      const gameUrl = typeof req.body?.gameUrl === 'string' ? req.body.gameUrl.trim() : '';
       const previewId = typeof req.body?.previewId === 'string' ? req.body.previewId.trim() : '';
 
-      const metaValidation = validateGameMetadata({ title, description, category });
+      const validCategoryIds = readAllCategories().map((c) => c.id);
+      const metaValidation = validateGameMetadata({
+        title,
+        description,
+        category,
+        validCategoryIds,
+      });
       if (!metaValidation.valid) {
         res.status(400).json({
           error: `Validation failed: ${metaValidation.errorCode}`,
-          errorAr: 'يرجى التحقق من اسم اللعبة والوصف والتصنيف.',
+          errorAr: 'يرجى التحقق من اسم اللعبة والوصف والقائمة المحددة.',
+        });
+        return;
+      }
+
+      if (sourceType === 'url' && !isSafeExternalGameUrl(gameUrl)) {
+        res.status(400).json({
+          error: 'Valid external website URL (https:// or http://) is required.',
+          errorAr: 'يرجى إدخال رابط موقع لعبة صالح يبدأ بـ https:// أو http://.',
         });
         return;
       }
@@ -842,50 +1212,59 @@ async function startServer() {
       const gameDestDir = resolveConfinedTargetPath(GAMES_DIR, gameId);
 
       try {
-        let entryHtmlPath = 'index.html';
+        let entryUrl = '';
         let zipFileName = 'game.zip';
         let zipSizeBytes = 0;
         let fileCount = 1;
 
-        if (zipFile) {
-          const extracted = extractOrSaveGamePackage(zipFile, gameDestDir);
-          entryHtmlPath = extracted.entryHtmlPath;
-          zipFileName = zipFile.originalname;
-          zipSizeBytes = zipFile.size;
-          fileCount = extracted.fileCount;
-        } else if (previewId && isValidResourceId(previewId)) {
-          const previewDir = resolveConfinedTargetPath(PREVIEWS_DIR, previewId);
-          if (!fs.existsSync(previewDir)) {
+        if (sourceType === 'url') {
+          entryUrl = gameUrl;
+          zipFileName = 'external-url';
+          zipSizeBytes = 0;
+          fileCount = 0;
+        } else {
+          let entryHtmlPath = 'index.html';
+          if (zipFile) {
+            const extracted = extractOrSaveGamePackage(zipFile, gameDestDir);
+            entryHtmlPath = extracted.entryHtmlPath;
+            zipFileName = zipFile.originalname;
+            zipSizeBytes = zipFile.size;
+            fileCount = extracted.fileCount;
+          } else if (previewId && isValidResourceId(previewId)) {
+            const previewDir = resolveConfinedTargetPath(PREVIEWS_DIR, previewId);
+            if (!fs.existsSync(previewDir)) {
+              res.status(400).json({
+                error: 'Preview package expired. Please select the game file again.',
+                errorAr: 'انتهت صلاحية المعاينة المؤقتة. يرجى إعادة رفع ملف اللعبة.',
+              });
+              return;
+            }
+            fs.cpSync(previewDir, gameDestDir, { recursive: true });
+            fs.rmSync(previewDir, { recursive: true, force: true });
+            entryHtmlPath =
+              typeof req.body?.entryHtmlPath === 'string' && req.body.entryHtmlPath.trim()
+                ? req.body.entryHtmlPath.replace(/\\/g, '/').replace(/^\/+/, '')
+                : 'index.html';
+            zipFileName =
+              typeof req.body?.zipFileName === 'string' && req.body.zipFileName
+                ? req.body.zipFileName.slice(0, 255)
+                : 'game.zip';
+            zipSizeBytes = Math.max(0, Number(req.body?.zipSizeBytes) || 0);
+            fileCount = Math.max(1, Number(req.body?.fileCount) || 1);
+          } else {
             res.status(400).json({
-              error: 'Preview package expired. Please select the game file again.',
-              errorAr: 'انتهت صلاحية المعاينة المؤقتة. يرجى إعادة رفع ملف اللعبة.',
+              error: 'HTML5 game ZIP archive or website URL is required.',
+              errorAr: 'يرجى رفع ملف اللعبة (ZIP / HTML5) أو إدخال رابط موقع اللعبة.',
             });
             return;
           }
-          fs.cpSync(previewDir, gameDestDir, { recursive: true });
-          fs.rmSync(previewDir, { recursive: true, force: true });
-          entryHtmlPath =
-            typeof req.body?.entryHtmlPath === 'string' && req.body.entryHtmlPath.trim()
-              ? req.body.entryHtmlPath.replace(/\\/g, '/').replace(/^\/+/, '')
-              : 'index.html';
-          zipFileName =
-            typeof req.body?.zipFileName === 'string' && req.body.zipFileName
-              ? req.body.zipFileName.slice(0, 255)
-              : 'game.zip';
-          zipSizeBytes = Math.max(0, Number(req.body?.zipSizeBytes) || 0);
-          fileCount = Math.max(1, Number(req.body?.fileCount) || 1);
-        } else {
-          res.status(400).json({
-            error: 'HTML5 game ZIP archive is required.',
-            errorAr: 'يرجى رفع ملف اللعبة بصيغة ZIP.',
-          });
-          return;
-        }
 
-        // Verify entryHtmlPath stays confined inside gameDestDir
-        const entryFileOnDisk = resolveConfinedTargetPath(gameDestDir, entryHtmlPath);
-        if (!fs.existsSync(entryFileOnDisk)) {
-          throw new Error('Entry index.html missing after extraction.');
+          // Verify entryHtmlPath stays confined inside gameDestDir
+          const entryFileOnDisk = resolveConfinedTargetPath(gameDestDir, entryHtmlPath);
+          if (!fs.existsSync(entryFileOnDisk)) {
+            throw new Error('Entry index.html missing after extraction.');
+          }
+          entryUrl = `/sandbox/games/${gameId}/${entryHtmlPath}`;
         }
 
         fs.writeFileSync(coverDest, coverFile.buffer);
@@ -900,7 +1279,8 @@ async function startServer() {
           description,
           category: category as GameCategory,
           coverUrl: `/storage/covers/${coverFilename}`,
-          entryUrl: `/sandbox/games/${gameId}/${entryHtmlPath}`,
+          entryUrl,
+          sourceType,
           zipFileName,
           zipSizeBytes,
           fileCount,
@@ -910,6 +1290,12 @@ async function startServer() {
           sortOrder: catalog.length === 0 ? 0 : maxOrder + 1,
           playsCount: 0,
           likesCount: 0,
+          dislikesCount: 0,
+          impressionsCount: 0,
+          totalPlayDurationSec: 0,
+          playSessionsCount: 0,
+          maxPlayDurationSec: 0,
+          reportsCount: 0,
           ownerUid: req.adminSub || 'local-admin',
           createdAt: now,
           updatedAt: now,
@@ -918,7 +1304,20 @@ async function startServer() {
         catalog.push(newGame);
         writeCatalog(catalog);
 
-        res.status(201).json({ game: newGame });
+        const responseGame =
+          newGame.status === 'hidden' && newGame.sourceType !== 'url'
+            ? {
+                ...newGame,
+                adminPreviewUrl: `${newGame.entryUrl}?previewToken=${encodeURIComponent(
+                  signToken({
+                    gameId: newGame.id,
+                    exp: Date.now() + PREVIEW_TOKEN_TTL_MS,
+                  })
+                )}`,
+              }
+            : newGame;
+
+        res.status(201).json({ game: responseGame });
       } catch (err) {
         fs.rmSync(coverDest, { force: true });
         fs.rmSync(gameDestDir, { recursive: true, force: true });
@@ -956,7 +1355,7 @@ async function startServer() {
     res.json({ games: updated.sort((a, b) => a.sortOrder - b.sortOrder) });
   });
 
-  // Update game details, status, cover image, or replace ZIP
+  // Update game details, status, cover image, replace ZIP, or switch/update external URL
   app.patch(
     '/api/admin/games/:id',
     requireAdmin,
@@ -1002,10 +1401,12 @@ async function startServer() {
           ? normalizeDeviceCompatibility(req.body.deviceCompatibility)
           : normalizeDeviceCompatibility(existing.deviceCompatibility);
 
+      const validCategoryIds = readAllCategories().map((c) => c.id);
       const metaValidation = validateGameMetadata({
         title: nextTitle,
         description: nextDescription,
         category: nextCategory,
+        validCategoryIds,
       });
       if (!metaValidation.valid) {
         res.status(400).json({
@@ -1015,12 +1416,33 @@ async function startServer() {
         return;
       }
 
+      const requestedSourceType: GameSourceType | undefined =
+        req.body?.sourceType === 'url'
+          ? 'url'
+          : req.body?.sourceType === 'zip'
+          ? 'zip'
+          : undefined;
+      const incomingGameUrl =
+        typeof req.body?.gameUrl === 'string' ? req.body.gameUrl.trim() : '';
+
       const files = req.files as Record<string, Express.Multer.File[]> | undefined;
       const coverFile = files?.coverImage?.[0];
       const zipFile = files?.gameZip?.[0];
 
+      if (requestedSourceType === 'url') {
+        const targetUrl = incomingGameUrl || (existing.sourceType === 'url' ? existing.entryUrl : '');
+        if (!isSafeExternalGameUrl(targetUrl)) {
+          res.status(400).json({
+            error: 'Valid external website URL is required.',
+            errorAr: 'يرجى إدخال رابط موقع لعبة صالح يبدأ بـ https:// أو http://.',
+          });
+          return;
+        }
+      }
+
       let nextCoverUrl = existing.coverUrl;
       let nextEntryUrl = existing.entryUrl;
+      let nextSourceType: GameSourceType = existing.sourceType === 'url' ? 'url' : 'zip';
       let nextZipFileName = existing.zipFileName;
       let nextZipSizeBytes = existing.zipSizeBytes;
       let nextFileCount = existing.fileCount;
@@ -1070,6 +1492,7 @@ async function startServer() {
             fs.rmSync(stagingDir, { recursive: true, force: true });
 
             nextEntryUrl = `/sandbox/games/${id}/${extracted.entryHtmlPath}`;
+            nextSourceType = 'zip';
             nextZipFileName = zipFile.originalname;
             nextZipSizeBytes = zipFile.size;
             nextFileCount = extracted.fileCount;
@@ -1077,6 +1500,14 @@ async function startServer() {
             fs.rmSync(stagingDir, { recursive: true, force: true });
             throw err;
           }
+        } else if (requestedSourceType === 'url' && incomingGameUrl) {
+          const gameDestDir = resolveConfinedTargetPath(GAMES_DIR, id);
+          fs.rmSync(gameDestDir, { recursive: true, force: true });
+          nextEntryUrl = incomingGameUrl;
+          nextSourceType = 'url';
+          nextZipFileName = 'external-url';
+          nextZipSizeBytes = 0;
+          nextFileCount = 0;
         }
 
         const updatedGame: GameRecord = {
@@ -1086,6 +1517,7 @@ async function startServer() {
           category: nextCategory as GameCategory,
           coverUrl: nextCoverUrl,
           entryUrl: nextEntryUrl,
+          sourceType: nextSourceType,
           zipFileName: nextZipFileName,
           zipSizeBytes: nextZipSizeBytes,
           fileCount: nextFileCount,
@@ -1097,7 +1529,19 @@ async function startServer() {
 
         catalog[idx] = updatedGame;
         writeCatalog(catalog);
-        res.json({ game: updatedGame });
+        const responseGame =
+          updatedGame.status === 'hidden' && updatedGame.sourceType !== 'url'
+            ? {
+                ...updatedGame,
+                adminPreviewUrl: `${updatedGame.entryUrl}?previewToken=${encodeURIComponent(
+                  signToken({
+                    gameId: updatedGame.id,
+                    exp: Date.now() + PREVIEW_TOKEN_TTL_MS,
+                  })
+                )}`,
+              }
+            : updatedGame;
+        res.json({ game: responseGame });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Update failed';
         res.status(400).json({
@@ -1144,6 +1588,67 @@ async function startServer() {
           // Non-fatal
         }
       }
+    }
+
+    const remainingReports = readReports().filter((r) => r.gameId !== id);
+    writeReports(remainingReports);
+
+    res.json({ ok: true, id });
+  });
+
+  // --- Protected Admin Game Issue Reports ---
+  app.get('/api/admin/reports', requireAdmin, (_req, res) => {
+    const reports = readReports().sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+    );
+    res.json({ reports });
+  });
+
+  app.patch('/api/admin/reports/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid report id' });
+      return;
+    }
+    const nextStatus: GameReportStatus =
+      req.body?.status === 'resolved' ? 'resolved' : 'open';
+    const reports = readReports();
+    const idx = reports.findIndex((r) => r.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Report not found' });
+      return;
+    }
+    reports[idx] = {
+      ...reports[idx],
+      status: nextStatus,
+      resolvedAt: nextStatus === 'resolved' ? new Date().toISOString() : undefined,
+    };
+    writeReports(reports);
+    res.json({ report: reports[idx] });
+  });
+
+  app.delete('/api/admin/reports/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidResourceId(id)) {
+      res.status(400).json({ error: 'Invalid report id' });
+      return;
+    }
+    const reports = readReports();
+    const target = reports.find((r) => r.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Report not found' });
+      return;
+    }
+    writeReports(reports.filter((r) => r.id !== id));
+
+    const games = readCatalog();
+    const gameIdx = games.findIndex((g) => g.id === target.gameId);
+    if (gameIdx !== -1) {
+      games[gameIdx] = {
+        ...games[gameIdx],
+        reportsCount: Math.max(0, (Number(games[gameIdx].reportsCount) || 0) - 1),
+      };
+      writeCatalog(games);
     }
 
     res.json({ ok: true, id });
@@ -1385,9 +1890,81 @@ async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
       appType: 'spa',
     });
+
+    // HMR is disabled in AI Studio; serve a WebSocket-free Vite client shim so CSS and
+    // module helpers work without attempting unreachable wss://...:24678 connections.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+import "/@vite/env";
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll(\`link[rel="stylesheet"][data-vite-dev-id="\${CSS.escape(id)}"]\`).forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== "." && url[0] !== "/") return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return \`\${pathname}?\${queryToInject}\${search ? "&" + search.slice(1) : ""}\${hash || ""}\`;
+}
+export class ErrorOverlay extends (globalThis.HTMLElement || class {}) {}
+`);
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');

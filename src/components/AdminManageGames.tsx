@@ -5,46 +5,64 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FileArchive,
+  FolderPlus,
+  Link2,
   Pencil,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   X,
 } from 'lucide-react';
-import { GAME_CATEGORIES, GAME_LIMITS } from '../types/game.ts';
+import {
+  GAME_CATEGORIES,
+  GAME_LIMITS,
+  isSafeExternalGameUrl,
+} from '../types/game.ts';
 import type {
+  CategoryDefinition,
   DeviceCompatibility,
   GameCategory,
   GameOrientation,
+  GameSourceType,
   Language,
 } from '../types/game.ts';
 import type { AdminGameRecord } from '../lib/apiClient.ts';
 import {
+  createAdminCategory,
   deleteAdminGame,
   reorderAdminGames,
   updateAdminGame,
 } from '../lib/apiClient.ts';
 import { normalizeImageToSquare1x1 } from '../lib/imageCropper.ts';
-import { reorderGameIds } from '../lib/catalogLogic.ts';
+import { computeCtrPercent, reorderGameIds } from '../lib/catalogLogic.ts';
 import {
   formatBytes,
-  formatLikeCount,
-  formatPlayCount,
   formatShortDate,
   getCategoryLabel,
   getDeviceCompatibilityLabel,
   getOrientationLabel,
   UI_COPY,
 } from '../lib/i18n.ts';
+import {
+  computeGameDurationMetrics,
+  formatDurationCompact,
+} from '../lib/playDurationAlgorithm.ts';
 import { GameCover } from './GameCover.tsx';
 
 interface AdminManageGamesProps {
   games: AdminGameRecord[];
+  categories?: readonly CategoryDefinition[];
   lang: Language;
+  onCategoriesChanged?: (nextCategories: CategoryDefinition[]) => void;
   onGamesChanged: (nextGames: AdminGameRecord[]) => void;
 }
 
 export function AdminManageGames({
   games,
+  categories = GAME_CATEGORIES,
   lang,
+  onCategoriesChanged,
   onGamesChanged,
 }: AdminManageGamesProps) {
   const t = UI_COPY[lang];
@@ -59,8 +77,15 @@ export function AdminManageGames({
   const [editDeviceCompat, setEditDeviceCompat] = useState<DeviceCompatibility>('both');
   const [editCoverFile, setEditCoverFile] = useState<File | null>(null);
   const [editCoverPreviewUrl, setEditCoverPreviewUrl] = useState<string | null>(null);
+  const [editSourceType, setEditSourceType] = useState<GameSourceType>('zip');
+  const [editGameUrl, setEditGameUrl] = useState('');
   const [editZipFile, setEditZipFile] = useState<File | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+
+  // Quick create category inside Edit Modal
+  const [editNewCatOpen, setEditNewCatOpen] = useState(false);
+  const [editNewCatAr, setEditNewCatAr] = useState('');
+  const [creatingCat, setCreatingCat] = useState(false);
 
   const [previewGame, setPreviewGame] = useState<AdminGameRecord | null>(null);
   const [confirmDeleteGame, setConfirmDeleteGame] = useState<AdminGameRecord | null>(
@@ -73,8 +98,22 @@ export function AdminManageGames({
     };
   }, [editCoverPreviewUrl]);
 
+  useEffect(() => {
+    if (!editingGame && !previewGame && !confirmDeleteGame) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (confirmDeleteGame) setConfirmDeleteGame(null);
+      else if (previewGame) setPreviewGame(null);
+      else if (editingGame) setEditingGame(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingGame, previewGame, confirmDeleteGame]);
+
   const openEditModal = (game: AdminGameRecord) => {
     setError(null);
+    const isUrl =
+      game.sourceType === 'url' || isSafeExternalGameUrl(game.entryUrl);
     setEditingGame(game);
     setEditTitle(game.title);
     setEditDescription(game.description);
@@ -83,7 +122,11 @@ export function AdminManageGames({
     setEditDeviceCompat(game.deviceCompatibility || 'both');
     setEditCoverFile(null);
     setEditCoverPreviewUrl(null);
+    setEditSourceType(isUrl ? 'url' : 'zip');
+    setEditGameUrl(isUrl ? game.entryUrl : '');
     setEditZipFile(null);
+    setEditNewCatOpen(false);
+    setEditNewCatAr('');
   };
 
   const handleEditCoverChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -136,10 +179,38 @@ export function AdminManageGames({
     e.target.value = '';
   };
 
+  const handleQuickCreateCategory = async () => {
+    const labelAr = editNewCatAr.trim();
+    if (!labelAr) return;
+    setError(null);
+    setCreatingCat(true);
+    try {
+      const res = await createAdminCategory({ labelAr });
+      onCategoriesChanged?.(res.categories);
+      setEditCategory(res.category.id);
+      setEditNewCatAr('');
+      setEditNewCatOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create category');
+    } finally {
+      setCreatingCat(false);
+    }
+  };
+
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingGame) return;
     setError(null);
+
+    if (editSourceType === 'url' && !isSafeExternalGameUrl(editGameUrl.trim())) {
+      setError(
+        lang === 'ar'
+          ? 'يرجى إدخال رابط موقع لعبة صالح يبدأ بـ https:// أو http://'
+          : 'Please enter a valid http:// or https:// website URL.'
+      );
+      return;
+    }
+
     setSavingEdit(true);
 
     try {
@@ -149,8 +220,13 @@ export function AdminManageGames({
       formData.append('category', editCategory);
       formData.append('orientation', editOrientation);
       formData.append('deviceCompatibility', editDeviceCompat);
+      formData.append('sourceType', editSourceType);
       if (editCoverFile) formData.append('coverImage', editCoverFile);
-      if (editZipFile) formData.append('gameZip', editZipFile);
+      if (editSourceType === 'url') {
+        formData.append('gameUrl', editGameUrl.trim());
+      } else if (editZipFile) {
+        formData.append('gameZip', editZipFile);
+      }
 
       const updated = await updateAdminGame(editingGame.id, formData);
       onGamesChanged(
@@ -239,32 +315,39 @@ export function AdminManageGames({
         {games.map((game, index) => {
           const isBusy = busyId === game.id;
           const isHidden = game.status === 'hidden';
+          const isUrlGame =
+            game.sourceType === 'url' || isSafeExternalGameUrl(game.entryUrl);
+          const duration = computeGameDurationMetrics(game);
+          const impressions = Math.max(0, Number(game.impressionsCount) || 0);
+          const ctrPercent = computeCtrPercent(game.playsCount, impressions);
+          const interactions =
+            (game.likesCount || 0) + (game.dislikesCount || 0) + duration.playSessionsCount;
           return (
             <div
               key={game.id}
               data-testid={`admin-game-row-${game.id}`}
-              className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-white/[0.02] transition-colors"
+              className="p-2.5 sm:p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 hover:bg-white/[0.02] transition-colors"
             >
-              <div className="flex items-start sm:items-center gap-3.5 min-w-0">
-                <div className="w-12 aspect-square rounded-lg overflow-hidden border border-white/10 shrink-0 bg-[#090C12]">
+              <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                <div className="w-10 aspect-square rounded-md overflow-hidden border border-white/10 shrink-0 bg-[#090C12]">
                   <GameCover src={game.coverUrl} alt={game.title} />
                 </div>
 
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-sm sm:text-base font-bold text-slate-100 truncate">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-100 truncate">
                       {game.title}
                     </h3>
                     <span
-                      className={`inline-flex items-center gap-1 text-xs font-semibold ${
+                      className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
                         isHidden ? 'text-slate-400' : 'text-emerald-400'
                       }`}
                     >
                       {isHidden ? (
-                        <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <EyeOff className="w-3 h-3 shrink-0" aria-hidden="true" />
                       ) : (
                         <CheckCircle2
-                          className="w-3.5 h-3.5 shrink-0"
+                          className="w-3 h-3 shrink-0"
                           aria-hidden="true"
                         />
                       )}
@@ -272,10 +355,21 @@ export function AdminManageGames({
                         {isHidden ? t.statusHidden : t.statusPublished}
                       </span>
                     </span>
+                    {isUrlGame && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-bold text-sky-300">
+                        <Link2 className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                        <span>{t.websiteGameBadge}</span>
+                      </span>
+                    )}
+                    {(game.reportsCount || 0) > 0 && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-bold text-amber-300 tabular-nums">
+                        {t.problemsLabel}: {game.reportsCount}
+                      </span>
+                    )}
                   </div>
 
-                  <p className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
-                    <span>{getCategoryLabel(game.category, lang)}</span>
+                  <p className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                    <span>{getCategoryLabel(game.category, lang, categories)}</span>
                     <span aria-hidden="true">·</span>
                     <span>{getOrientationLabel(game.orientation || 'responsive', lang)}</span>
                     <span aria-hidden="true">·</span>
@@ -286,16 +380,44 @@ export function AdminManageGames({
                       )}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">
-                      {formatPlayCount(game.playsCount, lang)}
+                    <span className="tabular-nums text-sky-300">
+                      {t.kpiTotalImpressions}: {impressions}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">
-                      {formatLikeCount(game.likesCount || 0, lang)}
+                    <span className="tabular-nums inline-flex items-center gap-0.5 text-amber-300">
+                      <Eye className="w-3 h-3" aria-hidden="true" />
+                      {game.playsCount}
                     </span>
                     <span aria-hidden="true">·</span>
+                    <span className="tabular-nums text-cyan-300">
+                      {t.kpiCtr}: {ctrPercent}%
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums text-emerald-300">
+                      {t.kpiTotalInteractions}: {interactions}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums inline-flex items-center gap-0.5 text-emerald-300">
+                      <ThumbsUp className="w-3 h-3" aria-hidden="true" />
+                      {game.likesCount || 0}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums inline-flex items-center gap-0.5 text-orange-300/90">
+                      <ThumbsDown className="w-3 h-3" aria-hidden="true" />
+                      {game.dislikesCount || 0}
+                    </span>
+                    {duration.playSessionsCount > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums text-amber-300/90">
+                          {t.kpiAvgPlayDuration}:{' '}
+                          {formatDurationCompact(duration.avgPlayDurationSec, lang)}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
                     <span className="tabular-nums">
-                      {formatBytes(game.zipSizeBytes, lang)}
+                      {isUrlGame ? t.websiteGameBadge : formatBytes(game.zipSizeBytes, lang)}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>
@@ -306,16 +428,16 @@ export function AdminManageGames({
               </div>
 
               {/* Action buttons */}
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1 shrink-0">
                 <button
                   type="button"
                   disabled={isBusy || index === 0}
                   onClick={() => handleReorder(game.id, 'up')}
                   aria-label={`${t.moveUpBtn}: ${game.title}`}
                   title={t.moveUpBtn}
-                  className="p-2 min-h-[38px] min-w-[38px] rounded-lg bg-[#171F2E] hover:bg-[#1E293B] disabled:opacity-40 border border-white/8 text-slate-200 inline-flex items-center justify-center cursor-pointer"
+                  className="p-1.5 min-h-[34px] min-w-[34px] rounded-md bg-[#171F2E] hover:bg-[#1E293B] disabled:opacity-40 border border-white/8 text-slate-200 inline-flex items-center justify-center cursor-pointer"
                 >
-                  <ArrowUp className="w-4 h-4" />
+                  <ArrowUp className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
@@ -323,9 +445,9 @@ export function AdminManageGames({
                   onClick={() => handleReorder(game.id, 'down')}
                   aria-label={`${t.moveDownBtn}: ${game.title}`}
                   title={t.moveDownBtn}
-                  className="p-2 min-h-[38px] min-w-[38px] rounded-lg bg-[#171F2E] hover:bg-[#1E293B] disabled:opacity-40 border border-white/8 text-slate-200 inline-flex items-center justify-center cursor-pointer"
+                  className="p-1.5 min-h-[34px] min-w-[34px] rounded-md bg-[#171F2E] hover:bg-[#1E293B] disabled:opacity-40 border border-white/8 text-slate-200 inline-flex items-center justify-center cursor-pointer"
                 >
-                  <ArrowDown className="w-4 h-4" />
+                  <ArrowDown className="w-3.5 h-3.5" />
                 </button>
 
                 <button
@@ -333,7 +455,7 @@ export function AdminManageGames({
                   disabled={isBusy}
                   onClick={() => setPreviewGame(game)}
                   aria-label={`${t.previewBtn}: ${game.title}`}
-                  className="px-3 py-1.5 min-h-[38px] rounded-lg bg-[#171F2E] hover:bg-[#1E293B] border border-white/8 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-2.5 py-1 min-h-[34px] rounded-md bg-[#171F2E] hover:bg-[#1E293B] border border-white/8 text-xs font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
                   <span>{t.previewBtn}</span>
@@ -344,7 +466,7 @@ export function AdminManageGames({
                   disabled={isBusy}
                   onClick={() => openEditModal(game)}
                   aria-label={`${t.editBtn}: ${game.title}`}
-                  className="px-3 py-1.5 min-h-[38px] rounded-lg bg-[#171F2E] hover:bg-[#1E293B] border border-white/8 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-2.5 py-1 min-h-[34px] rounded-md bg-[#171F2E] hover:bg-[#1E293B] border border-white/8 text-xs font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
                   <span>{t.editBtn}</span>
@@ -355,7 +477,7 @@ export function AdminManageGames({
                   disabled={isBusy}
                   onClick={() => handleToggleVisibility(game)}
                   aria-label={`${isHidden ? t.showBtn : t.hideBtn}: ${game.title}`}
-                  className="px-3 py-1.5 min-h-[38px] rounded-lg bg-[#171F2E] hover:bg-[#1E293B] border border-white/8 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-2.5 py-1 min-h-[34px] rounded-md bg-[#171F2E] hover:bg-[#1E293B] border border-white/8 text-xs font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer"
                 >
                   {isHidden ? (
                     <Eye className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
@@ -370,7 +492,7 @@ export function AdminManageGames({
                   disabled={isBusy}
                   onClick={() => setConfirmDeleteGame(game)}
                   aria-label={`${t.deleteBtn}: ${game.title}`}
-                  className="px-3 py-1.5 min-h-[38px] rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-2.5 py-1 min-h-[34px] rounded-md bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-xs font-semibold text-rose-300 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>{t.deleteBtn}</span>
@@ -413,6 +535,7 @@ export function AdminManageGames({
                 <input
                   id="edit-game-title"
                   type="text"
+                  dir="auto"
                   required
                   maxLength={GAME_LIMITS.MAX_TITLE_LENGTH}
                   value={editTitle}
@@ -422,24 +545,55 @@ export function AdminManageGames({
               </div>
 
               <div className="space-y-1.5">
-                <label
-                  htmlFor="edit-game-category"
-                  className="block text-sm font-semibold text-slate-200"
-                >
-                  {t.gameCategoryLabel}
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="edit-game-category"
+                    className="block text-sm font-semibold text-slate-200"
+                  >
+                    {t.gameCategoryLabel}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setEditNewCatOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-bold text-amber-300 cursor-pointer"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.newCategoryBtn}</span>
+                  </button>
+                </div>
                 <select
                   id="edit-game-category"
                   value={editCategory}
                   onChange={(e) => setEditCategory(e.target.value as GameCategory)}
                   className="w-full min-h-[44px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
                 >
-                  {GAME_CATEGORIES.map((cat) => (
+                  {categories.map((cat) => (
                     <option key={cat.id} value={cat.id}>
                       {lang === 'ar' ? cat.labelAr : cat.labelEn}
                     </option>
                   ))}
                 </select>
+                {editNewCatOpen && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      dir="auto"
+                      maxLength={GAME_LIMITS.MAX_CATEGORY_LABEL_LENGTH}
+                      value={editNewCatAr}
+                      onChange={(e) => setEditNewCatAr(e.target.value)}
+                      placeholder={t.newCategoryArPlaceholder}
+                      className="flex-1 min-h-[38px] px-3 rounded-lg bg-[#090C12] border border-amber-500/30 text-xs text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={creatingCat}
+                      onClick={() => void handleQuickCreateCategory()}
+                      className="px-3 py-1.5 min-h-[38px] rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      {creatingCat ? t.addingCategoryBtn : t.addCategorySubmit}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -493,10 +647,12 @@ export function AdminManageGames({
                 </label>
                 <textarea
                   id="edit-game-description"
+                  dir="auto"
                   rows={3}
                   maxLength={GAME_LIMITS.MAX_DESCRIPTION_LENGTH}
                   value={editDescription}
                   onChange={(e) => setEditDescription(e.target.value)}
+                  placeholder={t.gameDescPlaceholder}
                   className="w-full p-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
                 />
               </div>
@@ -525,24 +681,81 @@ export function AdminManageGames({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="edit-game-zip"
-                  className="block text-sm font-semibold text-slate-200"
-                >
-                  {t.replaceZipOptional}
-                </label>
-                <input
-                  id="edit-game-zip"
-                  type="file"
-                  accept=".zip,.html,.htm,application/zip,application/x-zip-compressed,text/html"
-                  onChange={handleEditZipChange}
-                  className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-[#171F2E] file:text-slate-100 file:font-semibold hover:file:bg-[#1E293B]"
-                />
-                {editZipFile && (
-                  <p className="text-xs text-amber-300 truncate">
-                    {editZipFile.name} · {formatBytes(editZipFile.size, lang)}
-                  </p>
+              {/* Game Source Mode in Edit Modal */}
+              <div className="space-y-2">
+                <span className="block text-sm font-semibold text-slate-200">
+                  {t.gameSourceLabel}
+                </span>
+                <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#090C12] border border-white/10">
+                  <button
+                    type="button"
+                    data-testid="edit-source-type-zip"
+                    onClick={() => setEditSourceType('zip')}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-bold cursor-pointer ${
+                      editSourceType === 'zip'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <FileArchive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.gameSourceZip}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="edit-source-type-url"
+                    onClick={() => setEditSourceType('url')}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-bold cursor-pointer ${
+                      editSourceType === 'url'
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Link2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.gameSourceUrl}</span>
+                  </button>
+                </div>
+
+                {editSourceType === 'url' ? (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="edit-game-url"
+                      className="block text-xs font-semibold text-slate-300"
+                    >
+                      {t.gameUrlLabel}
+                    </label>
+                    <input
+                      id="edit-game-url"
+                      data-testid="edit-game-url"
+                      type="url"
+                      dir="ltr"
+                      maxLength={GAME_LIMITS.MAX_GAME_URL_LENGTH}
+                      value={editGameUrl}
+                      onChange={(e) => setEditGameUrl(e.target.value)}
+                      placeholder={t.gameUrlPlaceholder}
+                      className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="edit-game-zip"
+                      className="block text-xs font-semibold text-slate-300"
+                    >
+                      {t.replaceZipOptional}
+                    </label>
+                    <input
+                      id="edit-game-zip"
+                      type="file"
+                      accept=".zip,.html,.htm,application/zip,application/x-zip-compressed,text/html"
+                      onChange={handleEditZipChange}
+                      className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-[#171F2E] file:text-slate-100 file:font-semibold hover:file:bg-[#1E293B]"
+                    />
+                    {editZipFile && (
+                      <p className="text-xs text-amber-300 truncate">
+                        {editZipFile.name} · {formatBytes(editZipFile.size, lang)}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
 
@@ -573,6 +786,9 @@ export function AdminManageGames({
           role="dialog"
           aria-modal="true"
           aria-label={previewGame.title}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewGame(null);
+          }}
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="max-w-5xl w-full rounded-2xl bg-[#111722] border border-white/10 overflow-hidden flex flex-col max-h-[90vh]">
@@ -590,12 +806,23 @@ export function AdminManageGames({
               </button>
             </div>
             <div className="bg-black w-full h-[65vh] min-h-[420px]">
-              <iframe
-                title={previewGame.title}
-                src={previewGame.adminPreviewUrl || previewGame.entryUrl}
-                sandbox="allow-scripts allow-pointer-lock allow-forms"
-                className="w-full h-full border-0"
-              />
+              {(() => {
+                const src = previewGame.adminPreviewUrl || previewGame.entryUrl;
+                const isUrl =
+                  previewGame.sourceType === 'url' || isSafeExternalGameUrl(src);
+                return (
+                  <iframe
+                    title={previewGame.title}
+                    src={src}
+                    sandbox={
+                      isUrl
+                        ? 'allow-scripts allow-same-origin allow-pointer-lock allow-forms allow-popups'
+                        : 'allow-scripts allow-pointer-lock allow-forms'
+                    }
+                    className="w-full h-full border-0"
+                  />
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -607,6 +834,9 @@ export function AdminManageGames({
           role="dialog"
           aria-modal="true"
           aria-label={t.confirmDeleteTitle}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmDeleteGame(null);
+          }}
           className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <div className="max-w-md w-full rounded-2xl bg-[#111722] border border-white/10 p-6 space-y-4">

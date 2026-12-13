@@ -1,10 +1,14 @@
-export type GameCategory =
+export type DefaultGameCategory =
   | 'action'
   | 'adventure'
   | 'puzzle'
   | 'racing'
   | 'sports'
   | 'strategy';
+
+export type GameCategory = string;
+
+export type GameSourceType = 'zip' | 'url';
 
 export type GameStatus = 'published' | 'hidden';
 
@@ -30,6 +34,7 @@ export interface GameRecord {
   category: GameCategory;
   coverUrl: string;
   entryUrl: string;
+  sourceType?: GameSourceType;
   zipFileName: string;
   zipSizeBytes: number;
   fileCount: number;
@@ -39,10 +44,45 @@ export interface GameRecord {
   sortOrder: number;
   playsCount: number;
   likesCount: number;
+  dislikesCount?: number;
+  impressionsCount?: number;
+  totalPlayDurationSec?: number;
+  playSessionsCount?: number;
+  maxPlayDurationSec?: number;
+  reportsCount?: number;
   ownerUid: string;
   createdAt: string;
   updatedAt: string;
 }
+
+export type GameReportReason =
+  | 'not_loading'
+  | 'controls_broken'
+  | 'lag_performance'
+  | 'inappropriate'
+  | 'other';
+
+export type GameReportStatus = 'open' | 'resolved';
+
+export interface GameReportRecord {
+  id: string;
+  gameId: string;
+  gameTitle: string;
+  reason: GameReportReason;
+  details: string;
+  deviceTarget: DeviceTarget;
+  status: GameReportStatus;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export const VALID_REPORT_REASONS: readonly GameReportReason[] = [
+  'not_loading',
+  'controls_broken',
+  'lag_performance',
+  'inappropriate',
+  'other',
+];
 
 export interface RecentPlayEntry {
   gameId: string;
@@ -79,6 +119,7 @@ export interface CategoryDefinition {
   id: GameCategory;
   labelAr: string;
   labelEn: string;
+  isCustom?: boolean;
 }
 
 export const GAME_CATEGORIES: CategoryDefinition[] = [
@@ -90,7 +131,7 @@ export const GAME_CATEGORIES: CategoryDefinition[] = [
   { id: 'strategy', labelAr: 'استراتيجية', labelEn: 'Strategy' },
 ];
 
-export const VALID_CATEGORY_IDS: readonly GameCategory[] = [
+export const VALID_CATEGORY_IDS: readonly string[] = [
   'action',
   'adventure',
   'puzzle',
@@ -114,11 +155,36 @@ export const VALID_DEVICE_COMPATIBILITIES: readonly DeviceCompatibility[] = [
 export const GAME_LIMITS = {
   MAX_TITLE_LENGTH: 120,
   MAX_DESCRIPTION_LENGTH: 2000,
+  MAX_CATEGORY_LABEL_LENGTH: 40,
+  MAX_GAME_URL_LENGTH: 1000,
   MAX_COVER_SIZE_BYTES: 10 * 1024 * 1024, // 10 MB
   MAX_ZIP_SIZE_BYTES: 50 * 1024 * 1024, // 50 MB
   MAX_UNCOMPRESSED_BYTES: 150 * 1024 * 1024, // 150 MB
   MAX_ZIP_FILES: 2000,
 } as const;
+
+export function isValidCategoryId(id: string): boolean {
+  return (
+    typeof id === 'string' &&
+    id.length >= 1 &&
+    id.length <= 48 &&
+    /^[a-z0-9_\-]+$/.test(id)
+  );
+}
+
+export function slugifyCategoryId(rawLabel: string, fallbackPrefix = 'cat'): string {
+  const ascii = rawLabel
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  if (ascii.length >= 2) {
+    return ascii;
+  }
+  const suffix = Date.now().toString(36).slice(-6);
+  return `${fallbackPrefix}_${suffix}`;
+}
 
 export interface ValidationResult {
   valid: boolean;
@@ -133,9 +199,11 @@ export function validateGameMetadata(input: {
   title: string;
   description: string;
   category: string;
+  validCategoryIds?: readonly string[];
 }): ValidationResult {
   const title = input.title.trim();
   const description = input.description.trim();
+  const category = input.category.trim();
 
   if (!title) {
     return { valid: false, errorCode: 'TITLE_REQUIRED' };
@@ -146,7 +214,12 @@ export function validateGameMetadata(input: {
   if (description.length > GAME_LIMITS.MAX_DESCRIPTION_LENGTH) {
     return { valid: false, errorCode: 'DESCRIPTION_TOO_LONG' };
   }
-  if (!VALID_CATEGORY_IDS.includes(input.category as GameCategory)) {
+  const allowedCategories = input.validCategoryIds;
+  if (allowedCategories && allowedCategories.length > 0) {
+    if (!allowedCategories.includes(category)) {
+      return { valid: false, errorCode: 'INVALID_CATEGORY' };
+    }
+  } else if (!isValidCategoryId(category)) {
     return { valid: false, errorCode: 'INVALID_CATEGORY' };
   }
   return { valid: true };
@@ -184,6 +257,20 @@ export function isSafeActionUrl(rawUrl: string): boolean {
       parsed.protocol === 'http:' ||
       parsed.protocol === 'mailto:' ||
       parsed.protocol === 'tg:'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isSafeExternalGameUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > GAME_LIMITS.MAX_GAME_URL_LENGTH) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      Boolean(parsed.hostname)
     );
   } catch {
     return false;

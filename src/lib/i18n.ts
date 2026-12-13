@@ -1,7 +1,9 @@
 import type {
+  CategoryDefinition,
   DeviceCompatibility,
   GameCategory,
   GameOrientation,
+  GameReportReason,
   Language,
 } from '../types/game.ts';
 import { GAME_CATEGORIES } from '../types/game.ts';
@@ -9,8 +11,15 @@ import { GAME_CATEGORIES } from '../types/game.ts';
 export const DEVELOPER_NAME_AR = 'محمد ماجد محمد فهمي';
 export const DEVELOPER_NAME_EN = 'Mohamed Maged Mohamed Fahmey';
 
-export function getCategoryLabel(category: GameCategory, lang: Language): string {
-  const found = GAME_CATEGORIES.find((c) => c.id === category);
+export function getCategoryLabel(
+  category: GameCategory,
+  lang: Language,
+  categories?: readonly CategoryDefinition[]
+): string {
+  const list = categories && categories.length > 0 ? categories : GAME_CATEGORIES;
+  const found =
+    list.find((c) => c.id === category) ||
+    GAME_CATEGORIES.find((c) => c.id === category);
   if (!found) return category;
   return lang === 'ar' ? found.labelAr : found.labelEn;
 }
@@ -57,6 +66,29 @@ export function formatLikeCount(count: number, lang: Language): string {
     return `${n.toLocaleString('en-US')} إعجاب`;
   }
   return n === 1 ? '1 like' : `${n.toLocaleString('en-US')} likes`;
+}
+
+export function formatDislikeCount(count: number, lang: Language): string {
+  const n = Math.max(0, Number(count) || 0);
+  if (lang === 'ar') {
+    return `${n.toLocaleString('en-US')} عدم إعجاب`;
+  }
+  return n === 1 ? '1 dislike' : `${n.toLocaleString('en-US')} dislikes`;
+}
+
+export function getReportReasonLabel(reason: GameReportReason, lang: Language): string {
+  if (lang === 'ar') {
+    if (reason === 'not_loading') return 'اللعبة لا تعمل أو لا تفتح';
+    if (reason === 'controls_broken') return 'أزرار التحكم لا تعمل';
+    if (reason === 'lag_performance') return 'بطء أو تقطيع أثناء اللعب';
+    if (reason === 'inappropriate') return 'محتوى غير مناسب';
+    return 'مشكلة أخرى';
+  }
+  if (reason === 'not_loading') return 'Game fails to load or start';
+  if (reason === 'controls_broken') return 'Controls not working';
+  if (reason === 'lag_performance') return 'Lag or poor performance';
+  if (reason === 'inappropriate') return 'Inappropriate content';
+  return 'Other issue';
 }
 
 export function formatBytes(bytes: number, lang: Language): string {
@@ -120,6 +152,16 @@ export const UI_COPY = {
     catalogTitle: 'مكتبة الألعاب الذكية',
     likeBtn: 'إعجاب',
     likedBtn: 'تم الإعجاب',
+    dislikeBtn: 'عدم إعجاب',
+    dislikedBtn: 'تم عدم الإعجاب',
+    reportIssueBtn: 'إبلاغ عن مشكلة',
+    reportModalTitle: 'الإبلاغ عن مشكلة في اللعبة',
+    reportReasonLabel: 'سبب البلاغ',
+    reportDetailsLabel: 'وصف المشكلة (اختياري)',
+    reportDetailsPlaceholder: 'اكتب تفاصيل المشكلة التي واجهتك...',
+    reportSubmitBtn: 'إرسال البلاغ',
+    reportSubmittingBtn: 'جارٍ الإرسال...',
+    reportSuccessMsg: 'تم إرسال البلاغ لإدارة المنصة بنجاح.',
     sortLabel: 'خوارزمية العرض',
     sortSmart: 'مقترحة لك',
     sortPopular: 'الأكثر شهرة',
@@ -173,23 +215,44 @@ export const UI_COPY = {
     kpiTotalGames: 'إجمالي الألعاب',
     kpiTotalPlays: 'إجمالي مرات التشغيل',
     kpiTotalLikes: 'إجمالي الإعجابات',
+    kpiTotalDislikes: 'إجمالي عدم الإعجاب',
     kpiPublished: 'الألعاب المنشورة',
     kpiHidden: 'الألعاب المخفية',
     kpiStorageUsed: 'مساحة التخزين المستخدمة',
     kpiAvgPlays: 'متوسط التشغيل لكل لعبة',
     kpiLikeRate: 'نسبة التفاعل بالإعجاب',
+    kpiAvgPlayDuration: 'متوسط مدة اللعب',
+    kpiLongestPlayDuration: 'أطول مدة لعب',
+    kpiSuggestedPlayRange: 'مدى اقتراح مدة اللعب',
+    kpiOpenReports: 'بلاغات مفتوحة',
+    kpiTotalSessions: 'جلسات اللعب المسجلة',
+    kpiTotalImpressions: 'مرات الظهور',
+    kpiCtr: 'نسبة النقر (CTR)',
+    kpiInteractionRate: 'معدل التفاعل',
+    kpiTotalInteractions: 'إجمالي التفاعلات',
+    viewsLabel: 'مشاهدة',
+    problemsLabel: 'المشاكل',
     tabAddGame: 'إضافة لعبة جديدة',
     tabManageGames: 'إدارة الألعاب',
-    tabAnalytics: 'الإحصائيات الكاملة',
+    tabAnalytics: 'الإحصائيات والخوارزميات',
+    tabReports: 'البلاغات',
     tabAdsSettings: 'الإعلانات والروابط',
     analyticsCategoryTitle: 'تحليل التصنيفات وتوزيع المكتبة',
     analyticsTopGamesTitle: 'أفضل الألعاب أداءً',
+    analyticsDurationTitle: 'إحصائيات كل لعبة (الظهور، النقر، التفاعل، المشاكل، والخوارزمية)',
     analyticsNoData: 'أضف ألعابًا لعرض الإحصائيات التفصيلية للمنصة.',
+    reportsTitle: 'بلاغات اللاعبين عن مشاكل الألعاب',
+    reportsEmpty: 'لا توجد بلاغات عن مشاكل الألعاب حاليًا.',
+    reportStatusOpen: 'مفتوح',
+    reportStatusResolved: 'تم الحل',
+    reportMarkResolved: 'تحديد كمحلول',
+    reportReopen: 'إعادة فتح',
+    reportDelete: 'حذف البلاغ',
     // Add Game Form
     gameNameLabel: 'اسم اللعبة',
     gameNamePlaceholder: 'مثال: سباق الصحراء',
     gameDescLabel: 'وصف اللعبة',
-    gameDescPlaceholder: 'اكتب وصفًا مختصرًا وطريقة اللعب...',
+    gameDescPlaceholder: 'اكتب وصفًا مختصرًا للعبة يظهر للاعبين ويساعد في البحث...',
     gameCategoryLabel: 'التصنيف',
     orientationLabel: 'اتجاه شاشة اللعب',
     orientationResponsive: 'تلقائي (متجاوب)',
@@ -203,6 +266,23 @@ export const UI_COPY = {
     coverUploadHint: 'اختر أي صورة من الهاتف أو الكمبيوتر (تُقص تلقائيًا 1:1)',
     zipUploadLabel: 'ملف اللعبة (ZIP أو ملف HTML5 حتى 50 ميجابايت)',
     zipUploadHint: 'أرشيف ZIP يحتوي على index.html وملفاته، أو ملف .html مباشرة',
+    gameSourceLabel: 'طريقة إضافة اللعبة',
+    gameSourceZip: 'رفع ملف (ZIP / HTML5)',
+    gameSourceUrl: 'رابط موقع لعبة (URL)',
+    gameUrlLabel: 'رابط موقع اللعبة الخارجي',
+    gameUrlPlaceholder: 'https://example.com/game',
+    gameUrlHint: 'أدخل رابط صفحة اللعبة المباشر (يبدأ بـ https:// أو http://) ليتم تشغيلها داخل الموقع.',
+    websiteGameBadge: 'رابط موقع',
+    openExternalSite: 'فتح في نافذة جديدة',
+    newCategoryBtn: '+ قائمة جديدة',
+    newCategoryArLabel: 'اسم القائمة الجديدة (عربي)',
+    newCategoryArPlaceholder: 'مثال: رعب، سيارات، طبخ...',
+    newCategoryEnLabel: 'الاسم بالإنجليزية (اختياري)',
+    newCategoryEnPlaceholder: 'e.g. Horror',
+    addCategorySubmit: 'إضافة القائمة',
+    addingCategoryBtn: 'جارٍ الإضافة...',
+    customCategoriesTitle: 'القوائم الإضافية',
+    deleteCategoryBtn: 'حذف القائمة',
     initialStatusLabel: 'حالة النشر',
     statusPublished: 'منشورة للزوار',
     statusHidden: 'مخفية مؤقتًا',
@@ -276,6 +356,16 @@ export const UI_COPY = {
     catalogTitle: 'Smart Game Library',
     likeBtn: 'Like',
     likedBtn: 'Liked',
+    dislikeBtn: 'Dislike',
+    dislikedBtn: 'Disliked',
+    reportIssueBtn: 'Report Issue',
+    reportModalTitle: 'Report a Game Issue',
+    reportReasonLabel: 'Issue Type',
+    reportDetailsLabel: 'Additional Details (Optional)',
+    reportDetailsPlaceholder: 'Describe what went wrong...',
+    reportSubmitBtn: 'Submit Report',
+    reportSubmittingBtn: 'Submitting...',
+    reportSuccessMsg: 'Issue report submitted to platform admins.',
     sortLabel: 'Ranking Algorithm',
     sortSmart: 'Recommended',
     sortPopular: 'Most Played',
@@ -326,22 +416,43 @@ export const UI_COPY = {
     kpiTotalGames: 'Total Games',
     kpiTotalPlays: 'Total Plays',
     kpiTotalLikes: 'Total Likes',
+    kpiTotalDislikes: 'Total Dislikes',
     kpiPublished: 'Published',
     kpiHidden: 'Hidden',
     kpiStorageUsed: 'Storage Used',
     kpiAvgPlays: 'Avg Plays / Game',
     kpiLikeRate: 'Like Rate',
+    kpiAvgPlayDuration: 'Avg Play Duration',
+    kpiLongestPlayDuration: 'Longest Play Duration',
+    kpiSuggestedPlayRange: 'Suggested Play Duration',
+    kpiOpenReports: 'Open Reports',
+    kpiTotalSessions: 'Play Sessions',
+    kpiTotalImpressions: 'Impressions',
+    kpiCtr: 'Click Rate (CTR)',
+    kpiInteractionRate: 'Interaction Rate',
+    kpiTotalInteractions: 'Interactions',
+    viewsLabel: 'Views',
+    problemsLabel: 'Issues',
     tabAddGame: 'Add New Game',
     tabManageGames: 'Manage Games',
-    tabAnalytics: 'Full Analytics',
+    tabAnalytics: 'Analytics & Algorithms',
+    tabReports: 'Reports',
     tabAdsSettings: 'Ads & Links',
     analyticsCategoryTitle: 'Category Breakdown & Library Share',
     analyticsTopGamesTitle: 'Top Performing Games',
+    analyticsDurationTitle: 'Per-Game Stats (Impressions, CTR, Engagement, Issues & Algorithm)',
     analyticsNoData: 'Upload games to view full platform analytics.',
+    reportsTitle: 'Player Game Issue Reports',
+    reportsEmpty: 'No game issue reports submitted yet.',
+    reportStatusOpen: 'Open',
+    reportStatusResolved: 'Resolved',
+    reportMarkResolved: 'Mark Resolved',
+    reportReopen: 'Reopen',
+    reportDelete: 'Delete Report',
     gameNameLabel: 'Game Title',
     gameNamePlaceholder: 'e.g. Desert Drift',
     gameDescLabel: 'Game Description',
-    gameDescPlaceholder: 'Describe gameplay and controls...',
+    gameDescPlaceholder: 'Short game description shown to players and used for search...',
     gameCategoryLabel: 'Category',
     orientationLabel: 'Screen Orientation',
     orientationResponsive: 'Responsive (Auto)',
@@ -355,6 +466,23 @@ export const UI_COPY = {
     coverUploadHint: 'Choose any image from phone or computer (auto 1:1 crop)',
     zipUploadLabel: 'Game Package (.zip or .html up to 50 MB)',
     zipUploadHint: 'ZIP archive containing index.html & assets, or a standalone .html file',
+    gameSourceLabel: 'Game Source',
+    gameSourceZip: 'Upload Package (ZIP / HTML5)',
+    gameSourceUrl: 'Website URL',
+    gameUrlLabel: 'Game Website URL',
+    gameUrlPlaceholder: 'https://example.com/game',
+    gameUrlHint: 'Enter a direct playable game URL (starts with https:// or http://) to embed inside the portal.',
+    websiteGameBadge: 'Website URL',
+    openExternalSite: 'Open in New Tab',
+    newCategoryBtn: '+ New Category',
+    newCategoryArLabel: 'New Category Name (Arabic)',
+    newCategoryArPlaceholder: 'e.g. رعب',
+    newCategoryEnLabel: 'English Name (Optional)',
+    newCategoryEnPlaceholder: 'e.g. Horror',
+    addCategorySubmit: 'Add Category',
+    addingCategoryBtn: 'Adding...',
+    customCategoriesTitle: 'Custom Categories',
+    deleteCategoryBtn: 'Delete Category',
     initialStatusLabel: 'Initial Visibility',
     statusPublished: 'Published',
     statusHidden: 'Hidden',

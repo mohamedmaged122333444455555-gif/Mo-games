@@ -161,3 +161,64 @@ test('getCrossPromoGames excludes current game and hidden games', () => {
   assert.equal(promos.length, 2);
   assert.ok(promos.every((g) => g.id !== 'g_puzzle' && g.id !== 'g_hidden'));
 });
+
+test('dislikes lower recommendation ranking both personally and globally', () => {
+  const likedAndClean: GameRecord = {
+    ...games[2],
+    id: 'g_clean',
+    playsCount: 20,
+    likesCount: 5,
+    dislikesCount: 0,
+    totalPlayDurationSec: 600,
+    playSessionsCount: 4,
+    maxPlayDurationSec: 240,
+  };
+  const heavilyDisliked: GameRecord = {
+    ...games[2],
+    id: 'g_bad',
+    playsCount: 50,
+    likesCount: 5,
+    dislikesCount: 20,
+  };
+
+  const globalRanked = rankGamesWithAlgorithm([heavilyDisliked, likedAndClean], 'smart', {}, nowMs);
+  assert.equal(globalRanked[0].id, 'g_clean');
+
+  const personalRanked = rankGamesWithAlgorithm(
+    [games[1], games[2]],
+    'smart',
+    { dislikedIds: [games[1].id], deviceTarget: 'mobile' },
+    nowMs
+  );
+  assert.equal(personalRanked[0].id, games[2].id);
+});
+
+test('higher CTR and positive interaction raise recommendation score', () => {
+  const highCtrGame: GameRecord = {
+    ...games[2],
+    id: 'g_high_ctr',
+    impressionsCount: 40,
+    playsCount: 30, // 75% CTR
+    likesCount: 15,
+    dislikesCount: 0,
+    playSessionsCount: 10,
+    totalPlayDurationSec: 1200,
+    maxPlayDurationSec: 300,
+  };
+  const lowCtrGame: GameRecord = {
+    ...games[2],
+    id: 'g_low_ctr',
+    impressionsCount: 500,
+    playsCount: 30, // 6% CTR
+    likesCount: 2,
+    dislikesCount: 1,
+    playSessionsCount: 2,
+    totalPlayDurationSec: 100,
+    maxPlayDurationSec: 60,
+  };
+
+  const ranked = rankGamesWithAlgorithm([lowCtrGame, highCtrGame], 'smart', {}, nowMs);
+  assert.equal(ranked[0].id, 'g_high_ctr');
+});
+
+

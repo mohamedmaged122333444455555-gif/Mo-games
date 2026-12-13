@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { GameAdRecord, GameRecord } from '../types/game.ts';
-import { isSafeActionUrl } from '../types/game.ts';
+import type { CategoryDefinition, GameAdRecord, GameRecord } from '../types/game.ts';
+import {
+  GAME_CATEGORIES,
+  isSafeActionUrl,
+  isSafeExternalGameUrl,
+  isValidCategoryId,
+  slugifyCategoryId,
+  validateGameMetadata,
+} from '../types/game.ts';
 import {
   computeAdminStats,
   filterPublicGames,
@@ -95,17 +102,66 @@ const sampleGames: GameRecord[] = [
   },
 ];
 
-test('computeAdminStats totals published, hidden, plays, likes, storage, and categories accurately', () => {
-  const stats = computeAdminStats(sampleGames);
+test('computeAdminStats totals published, hidden, plays, impressions, CTR, interactions, likes, dislikes, durations, reports, and categories accurately', () => {
+  const enriched = sampleGames.map((g, idx) =>
+    idx === 1
+      ? {
+          ...g,
+          impressionsCount: 240,
+          dislikesCount: 4,
+          totalPlayDurationSec: 600,
+          playSessionsCount: 3,
+          maxPlayDurationSec: 320,
+          reportsCount: 1,
+        }
+      : { ...g, impressionsCount: 180, dislikesCount: 1 }
+  );
+  const stats = computeAdminStats(enriched, [
+    {
+      id: 'rep_1',
+      gameId: 'g2',
+      gameTitle: 'Logic Grid',
+      reason: 'controls_broken',
+      details: 'Arrow keys stuck',
+      deviceTarget: 'desktop',
+      status: 'open',
+      createdAt: '2026-12-08T10:00:00.000Z',
+    },
+    {
+      id: 'rep_2',
+      gameId: 'g1',
+      gameTitle: 'Desert Drift',
+      reason: 'lag_performance',
+      details: 'Fixed',
+      deviceTarget: 'mobile',
+      status: 'resolved',
+      createdAt: '2026-12-07T10:00:00.000Z',
+    },
+  ]);
   assert.equal(stats.totalGames, 4);
   assert.equal(stats.totalPlays, 210);
+  assert.equal(stats.totalImpressions, 780);
+  assert.equal(stats.overallCtrPercent, 26.9);
   assert.equal(stats.totalLikes, 25);
+  assert.equal(stats.totalDislikes, 7);
+  assert.equal(stats.totalInteractions, 35);
+  assert.equal(stats.overallInteractionRatePercent, 16.7);
   assert.equal(stats.publishedCount, 3);
   assert.equal(stats.hiddenCount, 1);
   assert.equal(stats.totalStorageBytes, 8200);
   assert.equal(stats.avgPlaysPerGame, 52.5);
+  assert.equal(stats.avgPlayDurationSec, 200);
+  assert.equal(stats.longestPlayDurationSec, 320);
+  assert.equal(stats.openReportsCount, 1);
+  assert.equal(stats.totalReportsCount, 2);
   assert.equal(stats.topGames[0].id, 'g2');
   assert.equal(stats.categoryStats.length, 3);
+
+  const g2Analytics = stats.gameAnalytics.find((item) => item.game.id === 'g2');
+  assert.ok(g2Analytics);
+  assert.equal(g2Analytics.ctrPercent, 50);
+  assert.equal(g2Analytics.openReportsCount, 1);
+  assert.equal(g2Analytics.resolvedReportsCount, 0);
 });
 
 test('filterPublicGames hides hidden games and filters by query/category', () => {
@@ -193,3 +249,63 @@ test('reorderGameIds swaps adjacent items safely', () => {
   assert.deepEqual(reorderGameIds(['a', 'b', 'c'], 'a', 'up'), ['a', 'b', 'c']);
   assert.deepEqual(reorderGameIds(['a', 'b', 'c'], 'b', 'down'), ['a', 'c', 'b']);
 });
+
+test('isSafeExternalGameUrl validates http/https website game URLs and rejects unsafe schemes', () => {
+  assert.equal(isSafeExternalGameUrl('https://play.example.com/arcade'), true);
+  assert.equal(isSafeExternalGameUrl('http://localhost:3000/test-game.html'), true);
+  assert.equal(isSafeExternalGameUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeExternalGameUrl('data:text/html,<h1>Hi</h1>'), false);
+  assert.equal(isSafeExternalGameUrl('/sandbox/games/local/index.html'), false);
+  assert.equal(isSafeExternalGameUrl(''), false);
+});
+
+test('custom category IDs, slugs, validation, and admin stats work end-to-end', () => {
+  assert.equal(isValidCategoryId('horror'), true);
+  assert.equal(isValidCategoryId('survival_2d'), true);
+  assert.equal(isValidCategoryId('Invalid Cat!'), false);
+
+  assert.equal(slugifyCategoryId('Horror Games'), 'horror_games');
+  const arabicSlug = slugifyCategoryId('رعب وبقاء');
+  assert.equal(isValidCategoryId(arabicSlug), true);
+
+  const customCats: CategoryDefinition[] = [
+    ...GAME_CATEGORIES,
+    { id: 'horror', labelAr: 'رعب', labelEn: 'Horror', isCustom: true },
+  ];
+
+  const ok = validateGameMetadata({
+    title: 'Haunted Mansion Web',
+    description: '',
+    category: 'horror',
+    validCategoryIds: customCats.map((c) => c.id),
+  });
+  assert.equal(ok.valid, true);
+
+  const bad = validateGameMetadata({
+    title: 'Haunted Mansion Web',
+    description: '',
+    category: 'unknown_list',
+    validCategoryIds: customCats.map((c) => c.id),
+  });
+  assert.equal(bad.valid, false);
+  assert.equal(bad.errorCode, 'INVALID_CATEGORY');
+
+  const urlGame: GameRecord = {
+    ...sampleGames[0],
+    id: 'g_url_1',
+    title: 'Web Horror',
+    category: 'horror',
+    sourceType: 'url',
+    entryUrl: 'https://horror.example.com',
+    zipFileName: 'external-url',
+    zipSizeBytes: 0,
+    fileCount: 0,
+    playsCount: 10,
+  };
+  const stats = computeAdminStats([urlGame, ...sampleGames], [], customCats);
+  const horrorStat = stats.categoryStats.find((c) => c.category === 'horror');
+  assert.ok(horrorStat);
+  assert.equal(horrorStat.count, 1);
+  assert.equal(horrorStat.plays, 10);
+});
+

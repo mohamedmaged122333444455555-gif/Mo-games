@@ -19,8 +19,10 @@
         },
         "category": {
           "type": "string",
-          "enum": ["action", "adventure", "puzzle", "racing", "sports", "strategy"],
-          "description": "Primary game genre category."
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9_\\-]+$",
+          "description": "Primary game genre category identifier."
         },
         "coverUrl": {
           "type": "string",
@@ -32,13 +34,18 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1000,
-          "description": "Sandboxed entry HTML5 URL pointing to extracted index.html."
+          "description": "Sandboxed entry HTML5 URL or external game website URL."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["zip", "url"],
+          "description": "Source type for the game (uploaded ZIP/HTML5 archive or external website URL)."
         },
         "zipFileName": {
           "type": "string",
           "minLength": 1,
           "maxLength": 255,
-          "description": "Original uploaded ZIP filename."
+          "description": "Original uploaded ZIP filename or external-url marker."
         },
         "zipSizeBytes": {
           "type": "number",
@@ -146,7 +153,9 @@
         },
         "category": {
           "type": "string",
-          "enum": ["action", "adventure", "puzzle", "racing", "sports", "strategy"]
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9_\\-]+$"
         },
         "coverUrl": {
           "type": "string",

@@ -1,4 +1,13 @@
-import type { GameAdRecord, GameRecord, SiteSettings } from '../types/game.ts';
+import type {
+  CategoryDefinition,
+  DeviceTarget,
+  GameAdRecord,
+  GameRecord,
+  GameReportReason,
+  GameReportRecord,
+  GameReportStatus,
+  SiteSettings,
+} from '../types/game.ts';
 
 // In-memory admin token (never stored in localStorage/sessionStorage)
 let adminBearerToken: string | null = null;
@@ -63,6 +72,12 @@ export async function fetchPublicGames(): Promise<GameRecord[]> {
   return data.games;
 }
 
+export async function fetchPublicCategories(): Promise<CategoryDefinition[]> {
+  const res = await fetch('/api/categories');
+  const data = await parseJsonOrThrow<{ categories: CategoryDefinition[] }>(res);
+  return data.categories;
+}
+
 export async function fetchPublicGameById(id: string): Promise<GameRecord> {
   const res = await fetch(`/api/games/${encodeURIComponent(id)}`, {
     headers: adminHeaders(),
@@ -79,17 +94,77 @@ export async function recordGamePlay(id: string): Promise<number> {
   return data.playsCount;
 }
 
+export async function recordGameImpressions(gameIds: string[]): Promise<void> {
+  if (gameIds.length === 0) return;
+  await fetch('/api/games/impressions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ gameIds: gameIds.slice(0, 60) }),
+    keepalive: true,
+  }).catch(() => undefined);
+}
+
 export async function toggleGameLike(
   id: string,
-  action: 'like' | 'unlike'
-): Promise<number> {
+  action: 'like' | 'unlike',
+  removeDislike = false
+): Promise<{ likesCount: number; dislikesCount: number }> {
   const res = await fetch(`/api/games/${encodeURIComponent(id)}/like`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, removeDislike }),
   });
-  const data = await parseJsonOrThrow<{ likesCount: number }>(res);
-  return data.likesCount;
+  return parseJsonOrThrow<{ likesCount: number; dislikesCount: number }>(res);
+}
+
+export async function toggleGameDislike(
+  id: string,
+  action: 'dislike' | 'undislike',
+  removeLike = false
+): Promise<{ likesCount: number; dislikesCount: number }> {
+  const res = await fetch(`/api/games/${encodeURIComponent(id)}/dislike`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, removeLike }),
+  });
+  return parseJsonOrThrow<{ likesCount: number; dislikesCount: number }>(res);
+}
+
+export async function recordGameSession(
+  id: string,
+  durationSec: number
+): Promise<{
+  totalPlayDurationSec: number;
+  playSessionsCount: number;
+  maxPlayDurationSec: number;
+}> {
+  const res = await fetch(`/api/games/${encodeURIComponent(id)}/session`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ durationSec: Math.max(1, Math.round(durationSec)) }),
+    keepalive: true,
+  });
+  return parseJsonOrThrow<{
+    totalPlayDurationSec: number;
+    playSessionsCount: number;
+    maxPlayDurationSec: number;
+  }>(res);
+}
+
+export async function submitGameReport(
+  id: string,
+  payload: {
+    reason: GameReportReason;
+    details: string;
+    deviceTarget: DeviceTarget;
+  }
+): Promise<{ report: GameReportRecord; reportsCount: number }> {
+  const res = await fetch(`/api/games/${encodeURIComponent(id)}/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{ report: GameReportRecord; reportsCount: number }>(res);
 }
 
 export async function fetchSiteSettings(): Promise<SiteSettings> {
@@ -261,6 +336,60 @@ export async function reorderAdminGames(orderedIds: string[]): Promise<AdminGame
 
 export async function deleteAdminGame(id: string): Promise<void> {
   const res = await fetch(`/api/admin/games/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
+  await parseJsonOrThrow<{ ok: boolean }>(res, true);
+}
+
+export async function createAdminCategory(payload: {
+  labelAr: string;
+  labelEn?: string;
+}): Promise<{ category: CategoryDefinition; categories: CategoryDefinition[] }> {
+  const res = await fetch('/api/admin/categories', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{
+    category: CategoryDefinition;
+    categories: CategoryDefinition[];
+  }>(res, true);
+}
+
+export async function deleteAdminCategory(
+  id: string
+): Promise<{ ok: boolean; categories: CategoryDefinition[] }> {
+  const res = await fetch(`/api/admin/categories/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
+  return parseJsonOrThrow<{ ok: boolean; categories: CategoryDefinition[] }>(res, true);
+}
+
+export async function fetchAdminReports(): Promise<GameReportRecord[]> {
+  const res = await fetch('/api/admin/reports', {
+    headers: adminHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ reports: GameReportRecord[] }>(res, true);
+  return data.reports;
+}
+
+export async function updateAdminReportStatus(
+  id: string,
+  status: GameReportStatus
+): Promise<GameReportRecord> {
+  const res = await fetch(`/api/admin/reports/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ status }),
+  });
+  const data = await parseJsonOrThrow<{ report: GameReportRecord }>(res, true);
+  return data.report;
+}
+
+export async function deleteAdminReport(id: string): Promise<void> {
+  const res = await fetch(`/api/admin/reports/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     headers: adminHeaders(),
   });

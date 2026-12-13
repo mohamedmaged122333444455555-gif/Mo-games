@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   CheckCircle2,
@@ -17,6 +17,7 @@ import {
 import { GAME_CATEGORIES } from '../types/game.ts';
 import type {
   CatalogSortMode,
+  CategoryDefinition,
   DeviceTarget,
   GameCategory,
   GameRecord,
@@ -32,11 +33,13 @@ import {
   isGameCompatibleWithDevice,
   rankGamesWithAlgorithm,
 } from '../lib/recommendationAlgorithm.ts';
+import { recordGameImpressions } from '../lib/apiClient.ts';
 import { UI_COPY } from '../lib/i18n.ts';
 import { GameCard } from './GameCard.tsx';
 
 interface StorefrontHomeProps {
   games: GameRecord[];
+  categories?: readonly CategoryDefinition[];
   loading: boolean;
   error: string | null;
   lang: Language;
@@ -45,10 +48,12 @@ interface StorefrontHomeProps {
   playerSyncBusy: boolean;
   playerAuthError: string | null;
   likedIds: ReadonlySet<string>;
+  dislikedIds: ReadonlySet<string>;
   recentPlays: readonly RecentPlayEntry[];
   sortMode: CatalogSortMode;
   onChangeSortMode: (mode: CatalogSortMode) => void;
   onToggleLike: (gameId: string) => void;
+  onToggleDislike: (gameId: string) => void;
   onPlayerGoogleSignIn: () => void;
   onPlayerSignOut: () => void;
   onToggleLang: () => void;
@@ -58,6 +63,7 @@ interface StorefrontHomeProps {
 
 export function StorefrontHome({
   games,
+  categories = GAME_CATEGORIES,
   loading,
   error,
   lang,
@@ -66,10 +72,12 @@ export function StorefrontHome({
   playerSyncBusy,
   playerAuthError,
   likedIds,
+  dislikedIds,
   recentPlays,
   sortMode,
   onChangeSortMode,
   onToggleLike,
+  onToggleDislike,
   onPlayerGoogleSignIn,
   onPlayerSignOut,
   onToggleLang,
@@ -81,20 +89,41 @@ export function StorefrontHome({
   const [selectedCategory, setSelectedCategory] = useState<GameCategory | 'all'>('all');
   const [deviceFilter, setDeviceFilter] = useState<'all' | DeviceTarget>('all');
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const recordedImpressionsRef = useRef<Set<string>>(new Set());
 
   const publishedGames = useMemo(
     () => filterPublicGames(games, {}),
     [games]
   );
 
+  // Record real storefront impressions once per game per session
+  useEffect(() => {
+    if (loading || publishedGames.length === 0) return;
+    const unrecordedIds = publishedGames
+      .map((g) => g.id)
+      .filter((id) => !recordedImpressionsRef.current.has(id));
+    if (unrecordedIds.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      const batch = unrecordedIds.slice(0, 60);
+      for (const id of batch) {
+        recordedImpressionsRef.current.add(id);
+      }
+      void recordGameImpressions(batch);
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [loading, publishedGames]);
+
   const rankedAllGames = useMemo(
     () =>
       rankGamesWithAlgorithm(publishedGames, sortMode, {
         likedIds,
+        dislikedIds,
         recentPlays,
         deviceTarget,
       }),
-    [publishedGames, sortMode, likedIds, recentPlays, deviceTarget]
+    [publishedGames, sortMode, likedIds, dislikedIds, recentPlays, deviceTarget]
   );
 
   const filteredGames = useMemo(() => {
@@ -107,6 +136,7 @@ export function StorefrontHome({
 
     return rankGamesWithAlgorithm(matched, sortMode, {
       likedIds,
+      dislikedIds,
       recentPlays,
       deviceTarget: deviceFilter === 'all' ? deviceTarget : deviceFilter,
     });
@@ -117,17 +147,18 @@ export function StorefrontHome({
     deviceFilter,
     sortMode,
     likedIds,
+    dislikedIds,
     recentPlays,
     deviceTarget,
   ]);
 
   const recentGames = useMemo(
-    () => getRecentlyAddedGames(games, 4),
+    () => getRecentlyAddedGames(games, 12),
     [games]
   );
 
   const popularGames = useMemo(
-    () => getMostPlayedGames(games, 4),
+    () => getMostPlayedGames(games, 12),
     [games]
   );
 
@@ -135,10 +166,11 @@ export function StorefrontHome({
     () =>
       rankGamesWithAlgorithm(publishedGames, 'smart', {
         likedIds,
+        dislikedIds,
         recentPlays,
         deviceTarget,
-      }).slice(0, 4),
-    [publishedGames, likedIds, recentPlays, deviceTarget]
+      }).slice(0, 12),
+    [publishedGames, likedIds, dislikedIds, recentPlays, deviceTarget]
   );
 
   const recentlyPlayedGames = useMemo(() => {
@@ -148,7 +180,7 @@ export function StorefrontHome({
     for (const entry of recentPlays) {
       const found = byId.get(entry.gameId);
       if (found) list.push(found);
-      if (list.length >= 4) break;
+      if (list.length >= 12) break;
     }
     return list;
   }, [publishedGames, recentPlays]);
@@ -167,12 +199,12 @@ export function StorefrontHome({
   ];
 
   return (
-    <main id="top" className="pb-16 overflow-x-hidden">
+    <main id="top" className="pb-12 overflow-x-hidden">
       {/* Hero Section */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 pb-8">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          <div className="lg:col-span-6 min-w-0 flex flex-col justify-between gap-6 py-2">
-            <div className="flex items-center justify-between gap-4">
+      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-5">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+          <div className="lg:col-span-6 min-w-0 flex flex-col justify-between gap-4 py-1">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="text-sm font-semibold text-amber-400 tabular-nums flex items-center gap-2 flex-wrap">
                 <span>
                   {publishedGames.length} {t.availableGamesLabel}
@@ -224,7 +256,7 @@ export function StorefrontHome({
           </div>
 
           <div className="lg:col-span-6">
-            <div className="relative rounded-2xl overflow-hidden border border-white/10 bg-[#111722] aspect-[16/9] lg:aspect-auto lg:h-full min-h-[220px]">
+            <div className="relative rounded-2xl overflow-hidden border border-white/10 bg-[#111722] aspect-[16/9] lg:aspect-auto lg:h-full min-h-[160px]">
               {!heroImgFailed ? (
                 <img
                   src="/src/assets/images/mo_games_hero_banner_1797108344663.jpg"
@@ -367,13 +399,14 @@ export function StorefrontHome({
             >
               {t.allCategories}
             </button>
-            {GAME_CATEGORIES.map((cat) => {
+            {categories.map((cat) => {
               const active = selectedCategory === cat.id;
               return (
                 <button
                   key={cat.id}
                   type="button"
                   role="tab"
+                  data-testid={`category-tab-${cat.id}`}
                   aria-selected={active}
                   onClick={() => setSelectedCategory(cat.id)}
                   className={`px-3.5 py-2 min-h-[40px] rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -446,7 +479,7 @@ export function StorefrontHome({
       {/* Catalog Content */}
       <section
         id="catalog"
-        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12"
+        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-5"
       >
         {error && (
           <div
@@ -458,17 +491,16 @@ export function StorefrontHome({
         )}
 
         {loading ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
-            {[1, 2, 3, 4].map((n) => (
+          <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5">
+            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => (
               <div
                 key={n}
-                className="rounded-xl bg-[#111722] border border-white/8 overflow-hidden animate-pulse"
+                className="rounded-md bg-[#111722] border border-white/8 overflow-hidden animate-pulse"
               >
                 <div className="aspect-square bg-slate-800/60" />
-                <div className="p-4 space-y-3">
-                  <div className="h-4 bg-slate-800 rounded w-2/3" />
-                  <div className="h-3 bg-slate-800 rounded w-1/2" />
-                  <div className="h-10 bg-slate-800 rounded w-full" />
+                <div className="p-1.5 space-y-1">
+                  <div className="h-2.5 bg-slate-800 rounded w-3/4" />
+                  <div className="h-2 bg-slate-800 rounded w-1/2" />
                 </div>
               </div>
             ))}
@@ -514,16 +546,16 @@ export function StorefrontHome({
               </button>
             </div>
           ) : (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/8 pb-3">
-                <h2 className="text-xl font-bold text-slate-100">{t.catalogTitle}</h2>
-                <div className="flex items-center gap-2 overflow-x-auto max-w-full">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 pb-1.5">
+                <h2 className="text-sm font-bold text-slate-100">{t.catalogTitle}</h2>
+                <div className="flex items-center gap-1.5 overflow-x-auto max-w-full">
                   {sortOptions.map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
                       onClick={() => onChangeSortMode(opt.id)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
+                      className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors ${
                         sortMode === opt.id
                           ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                           : 'text-slate-400 hover:text-slate-100'
@@ -534,15 +566,18 @@ export function StorefrontHome({
                   ))}
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5">
                 {filteredGames.map((game) => (
                   <GameCard
                     key={game.id}
                     game={game}
                     lang={lang}
+                    categories={categories}
                     isLiked={likedIds.has(game.id)}
+                    isDisliked={dislikedIds.has(game.id)}
                     onPlay={onPlayGame}
                     onToggleLike={onToggleLike}
+                    onToggleDislike={onToggleDislike}
                   />
                 ))}
               </div>
@@ -552,25 +587,28 @@ export function StorefrontHome({
           <>
             {/* Suggested Games List */}
             {suggestedGames.length > 0 && (
-              <div id="suggested" data-testid="home-suggested-section" className="space-y-4">
-                <div className="flex items-center justify-between border-b border-white/8 pb-3">
-                  <h2 className="text-xl font-bold text-slate-100 flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
+              <div id="suggested" data-testid="home-suggested-section" className="space-y-2">
+                <div className="flex items-center justify-between border-b border-white/8 pb-1">
+                  <h2 className="text-xs sm:text-sm font-bold text-slate-100 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
                     <span>{t.suggestedTitle}</span>
                   </h2>
-                  <span className="text-xs text-slate-400 tabular-nums">
+                  <span className="text-[11px] text-slate-400 tabular-nums">
                     {suggestedGames.length}
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+                <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5">
                   {suggestedGames.map((game) => (
                     <GameCard
                       key={`suggested-${game.id}`}
                       game={game}
                       lang={lang}
+                      categories={categories}
                       isLiked={likedIds.has(game.id)}
+                      isDisliked={dislikedIds.has(game.id)}
                       onPlay={onPlayGame}
                       onToggleLike={onToggleLike}
+                      onToggleDislike={onToggleDislike}
                     />
                   ))}
                 </div>
@@ -579,25 +617,28 @@ export function StorefrontHome({
 
             {/* Recently Played Section */}
             {recentlyPlayedGames.length > 0 && (
-              <div id="recently-played" data-testid="recently-played-section" className="space-y-4">
-                <div className="flex items-center justify-between border-b border-white/8 pb-3">
-                  <h2 className="text-xl font-bold text-slate-100 flex items-center gap-2">
-                    <Clock className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
+              <div id="recently-played" data-testid="recently-played-section" className="space-y-2">
+                <div className="flex items-center justify-between border-b border-white/8 pb-1">
+                  <h2 className="text-xs sm:text-sm font-bold text-slate-100 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
                     <span>{t.recentlyPlayedTitle}</span>
                   </h2>
-                  <span className="text-xs text-slate-400 tabular-nums">
+                  <span className="text-[11px] text-slate-400 tabular-nums">
                     {recentlyPlayedGames.length}
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+                <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5">
                   {recentlyPlayedGames.map((game) => (
                     <GameCard
                       key={`played-${game.id}`}
                       game={game}
                       lang={lang}
+                      categories={categories}
                       isLiked={likedIds.has(game.id)}
+                      isDisliked={dislikedIds.has(game.id)}
                       onPlay={onPlayGame}
                       onToggleLike={onToggleLike}
+                      onToggleDislike={onToggleDislike}
                     />
                   ))}
                 </div>
@@ -605,16 +646,16 @@ export function StorefrontHome({
             )}
 
             {/* Algorithmic Smart Library */}
-            <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/8 pb-3">
-                <h2 className="text-xl font-bold text-slate-100 flex items-center gap-2">
-                  <Sparkles className="w-5 h-5 text-amber-400 shrink-0" aria-hidden="true" />
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/8 pb-1">
+                <h2 className="text-xs sm:text-sm font-bold text-slate-100 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
                   <span>{t.catalogTitle}</span>
                 </h2>
                 <div
                   role="tablist"
                   aria-label={t.sortLabel}
-                  className="flex items-center gap-1.5 max-w-full min-w-0 overflow-x-auto pb-1 sm:pb-0"
+                  className="flex items-center gap-1 max-w-full min-w-0 overflow-x-auto pb-1 sm:pb-0"
                 >
                   {sortOptions.map((opt) => (
                     <button
@@ -624,7 +665,7 @@ export function StorefrontHome({
                       data-testid={`sort-mode-${opt.id}`}
                       aria-selected={sortMode === opt.id}
                       onClick={() => onChangeSortMode(opt.id)}
-                      className={`px-3 py-1.5 min-h-[34px] rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      className={`px-2 py-1 min-h-[28px] rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                         sortMode === opt.id
                           ? 'bg-amber-500 text-slate-950'
                           : 'bg-[#111722] text-slate-300 hover:text-white border border-white/8'
@@ -638,58 +679,67 @@ export function StorefrontHome({
 
               <div
                 data-testid="smart-catalog-grid"
-                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5"
+                className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5"
               >
                 {rankedAllGames.map((game) => (
                   <GameCard
                     key={`smart-${game.id}`}
                     game={game}
                     lang={lang}
+                    categories={categories}
                     isLiked={likedIds.has(game.id)}
+                    isDisliked={dislikedIds.has(game.id)}
                     onPlay={onPlayGame}
                     onToggleLike={onToggleLike}
+                    onToggleDislike={onToggleDislike}
                   />
                 ))}
               </div>
             </div>
 
             {/* Recently Added */}
-            <div id="recent" className="space-y-4">
-              <div className="flex items-center justify-between border-b border-white/8 pb-3">
-                <h2 className="text-xl font-bold text-slate-100">
+            <div id="recent" className="space-y-2">
+              <div className="flex items-center justify-between border-b border-white/8 pb-1">
+                <h2 className="text-xs sm:text-sm font-bold text-slate-100">
                   {t.recentlyAddedTitle}
                 </h2>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5">
                 {recentGames.map((game) => (
                   <GameCard
                     key={`recent-${game.id}`}
                     game={game}
                     lang={lang}
+                    categories={categories}
                     isLiked={likedIds.has(game.id)}
+                    isDisliked={dislikedIds.has(game.id)}
                     onPlay={onPlayGame}
                     onToggleLike={onToggleLike}
+                    onToggleDislike={onToggleDislike}
                   />
                 ))}
               </div>
             </div>
 
             {/* Most Played */}
-            <div id="popular" className="space-y-4">
-              <div className="flex items-center justify-between border-b border-white/8 pb-3">
-                <h2 className="text-xl font-bold text-slate-100">
+            <div id="popular" className="space-y-2">
+              <div className="flex items-center justify-between border-b border-white/8 pb-1">
+                <h2 className="text-xs sm:text-sm font-bold text-slate-100">
                   {t.mostPlayedTitle}
                 </h2>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5">
+              <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12 gap-1.5">
                 {popularGames.map((game) => (
                   <GameCard
                     key={`popular-${game.id}`}
                     game={game}
                     lang={lang}
+                    categories={categories}
                     isLiked={likedIds.has(game.id)}
+                    isDisliked={dislikedIds.has(game.id)}
                     onPlay={onPlayGame}
                     onToggleLike={onToggleLike}
+                    onToggleDislike={onToggleDislike}
                   />
                 ))}
               </div>

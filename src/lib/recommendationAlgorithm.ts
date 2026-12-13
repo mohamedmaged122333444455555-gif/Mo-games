@@ -5,9 +5,11 @@ import type {
   GameRecord,
   RecentPlayEntry,
 } from '../types/game.ts';
+import { computeGameDurationMetrics } from './playDurationAlgorithm.ts';
 
 export interface PlayerRankingContext {
   likedIds?: ReadonlySet<string> | readonly string[];
+  dislikedIds?: ReadonlySet<string> | readonly string[];
   recentPlays?: readonly RecentPlayEntry[];
   deviceTarget?: DeviceTarget;
 }
@@ -54,15 +56,57 @@ export function computeDeviceSuitabilityMultiplier(
   return boost;
 }
 
+export function computeQualityPenaltyMultiplier(
+  game: Pick<GameRecord, 'likesCount' | 'dislikesCount' | 'reportsCount'>
+): number {
+  const likes = Math.max(0, Number(game.likesCount) || 0);
+  const dislikes = Math.max(0, Number(game.dislikesCount) || 0);
+  const reports = Math.max(0, Number(game.reportsCount) || 0);
+
+  const approvalRatio =
+    dislikes === 0 ? 1.0 : (likes + 2) / (likes + dislikes * 2.5 + 2);
+  const reportFactor = reports === 0 ? 1.0 : 1 / (1 + reports * 0.2);
+
+  return Math.max(0.08, Math.round(approvalRatio * reportFactor * 1000) / 1000);
+}
+
+export function computeCtrMultiplier(
+  game: Pick<GameRecord, 'playsCount' | 'impressionsCount'>
+): number {
+  const impressions = Math.max(0, Number(game.impressionsCount) || 0);
+  const plays = Math.max(0, Number(game.playsCount) || 0);
+  if (impressions < 3) return 1.0;
+
+  const ctr = Math.min(1, plays / impressions);
+  const boost = 0.8 + Math.min(0.65, Math.sqrt(ctr) * 0.72);
+  return Math.max(0.8, Math.min(1.45, Math.round(boost * 1000) / 1000));
+}
+
+export function computeInteractionMultiplier(
+  game: Pick<GameRecord, 'playsCount' | 'likesCount' | 'dislikesCount' | 'playSessionsCount'>
+): number {
+  const plays = Math.max(0, Number(game.playsCount) || 0);
+  const likes = Math.max(0, Number(game.likesCount) || 0);
+  const dislikes = Math.max(0, Number(game.dislikesCount) || 0);
+  const sessions = Math.max(0, Number(game.playSessionsCount) || 0);
+  if (plays === 0) return 1.0;
+
+  const positiveInteractions = Math.max(0, likes + sessions * 0.5 - dislikes * 1.25);
+  const rate = Math.min(1.5, positiveInteractions / Math.max(1, plays));
+  const boost = 0.92 + rate * 0.24;
+  return Math.max(0.8, Math.min(1.3, Math.round(boost * 1000) / 1000));
+}
+
 export function computeTrendingScore(game: GameRecord, nowMs = Date.now()): number {
   const plays = Math.max(0, Number(game.playsCount) || 0);
   const likes = Math.max(0, Number(game.likesCount) || 0);
+  const dislikes = Math.max(0, Number(game.dislikesCount) || 0);
   const createdMs = Date.parse(game.createdAt);
   const ageHours = Number.isNaN(createdMs)
     ? 24
     : Math.max(0, (nowMs - createdMs) / (1000 * 60 * 60));
 
-  const engagement = plays * 1.0 + likes * 3.0 + 1.0;
+  const engagement = Math.max(0.25, plays * 1.0 + likes * 3.0 - dislikes * 3.5 + 1.0);
   return engagement / Math.pow(ageHours + 2, 1.25);
 }
 
@@ -75,10 +119,17 @@ export function computeCategoryAffinity(
     context.likedIds instanceof Set
       ? context.likedIds
       : new Set(context.likedIds || []);
+  const dislikedSet =
+    context.dislikedIds instanceof Set
+      ? context.dislikedIds
+      : new Set(context.dislikedIds || []);
 
   for (const g of games) {
     if (likedSet.has(g.id)) {
       affinity.set(g.category, (affinity.get(g.category) || 0) + 3);
+    }
+    if (dislikedSet.has(g.id)) {
+      affinity.set(g.category, Math.max(-4, (affinity.get(g.category) || 0) - 2.5));
     }
   }
 
@@ -95,14 +146,34 @@ export function computePersonalizedScore(
   affinity: ReadonlyMap<GameCategory, number>,
   likedSet: ReadonlySet<string>,
   nowMs = Date.now(),
-  deviceTarget?: DeviceTarget
+  deviceTarget?: DeviceTarget,
+  dislikedSet: ReadonlySet<string> = new Set()
 ): number {
   const baseTrending = computeTrendingScore(game, nowMs);
   const catAffinity = affinity.get(game.category) || 0;
-  const categoryBoost = 1 + Math.min(2.5, catAffinity * 0.25);
+  const categoryBoost =
+    catAffinity >= 0
+      ? 1 + Math.min(2.5, catAffinity * 0.25)
+      : Math.max(0.45, 1 + catAffinity * 0.12);
   const discoveryMultiplier = likedSet.has(game.id) ? 0.95 : 1.08;
   const deviceMultiplier = computeDeviceSuitabilityMultiplier(game, deviceTarget);
-  return baseTrending * categoryBoost * discoveryMultiplier * deviceMultiplier;
+  const durationMultiplier = computeGameDurationMetrics(game).engagementMultiplier;
+  const qualityMultiplier = computeQualityPenaltyMultiplier(game);
+  const ctrMultiplier = computeCtrMultiplier(game);
+  const interactionMultiplier = computeInteractionMultiplier(game);
+  const personalDislikeMultiplier = dislikedSet.has(game.id) ? 0.05 : 1.0;
+
+  return (
+    baseTrending *
+    categoryBoost *
+    discoveryMultiplier *
+    deviceMultiplier *
+    durationMultiplier *
+    qualityMultiplier *
+    ctrMultiplier *
+    interactionMultiplier *
+    personalDislikeMultiplier
+  );
 }
 
 export function rankGamesWithAlgorithm(
@@ -132,18 +203,25 @@ export function rankGamesWithAlgorithm(
 
   if (mode === 'most_liked') {
     return list.slice().sort((a, b) => {
+      const aNet = (a.likesCount || 0) - (a.dislikesCount || 0);
+      const bNet = (b.likesCount || 0) - (b.dislikesCount || 0);
+      if (bNet !== aNet) return bNet - aNet;
       const likesDiff = (b.likesCount || 0) - (a.likesCount || 0);
       if (likesDiff !== 0) return likesDiff;
       return b.playsCount - a.playsCount;
     });
   }
 
-  // 'smart': Personalized affinity + trending engagement + mobile/desktop device optimization
+  // 'smart': Personalized affinity + trending + play duration retention + dislike penalty + device match
   const affinity = computeCategoryAffinity(list, context);
   const likedSet =
     context.likedIds instanceof Set
       ? context.likedIds
       : new Set(context.likedIds || []);
+  const dislikedSet =
+    context.dislikedIds instanceof Set
+      ? context.dislikedIds
+      : new Set(context.dislikedIds || []);
 
   return list
     .map((game) => ({
@@ -153,7 +231,8 @@ export function rankGamesWithAlgorithm(
         affinity,
         likedSet,
         nowMs,
-        context.deviceTarget
+        context.deviceTarget,
+        dislikedSet
       ),
     }))
     .sort((a, b) => {

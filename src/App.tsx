@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import type { User } from 'firebase/auth';
+import { GAME_CATEGORIES } from './types/game.ts';
 import type {
   CatalogSortMode,
+  CategoryDefinition,
   DeviceTarget,
   GameAdRecord,
   GameRecord,
@@ -12,8 +14,10 @@ import type {
 } from './types/game.ts';
 import {
   fetchPublicAds,
+  fetchPublicCategories,
   fetchPublicGames,
   fetchSiteSettings,
+  toggleGameDislike,
   toggleGameLike,
 } from './lib/apiClient.ts';
 import { auth, googleProvider } from './lib/firebase.ts';
@@ -31,6 +35,12 @@ import { StorefrontHome } from './components/StorefrontHome.tsx';
 import { GamePlayerPage } from './components/GamePlayerPage.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { StartupLaunchPopups } from './components/StartupLaunchPopups.tsx';
+import type { LaunchPopupStage } from './components/StartupLaunchPopups.tsx';
+import {
+  SITE_ENTRY_POPUP_DELAY_MS,
+  getNextSitePopupStage,
+  shouldScheduleSiteEntryPopup,
+} from './lib/sitePopupLogic.ts';
 
 type RouteState =
   | { view: 'home' }
@@ -38,13 +48,14 @@ type RouteState =
   | { view: 'admin' };
 
 const GUEST_LIKES_KEY = 'mo_games_guest_likes';
+const GUEST_DISLIKES_KEY = 'mo_games_guest_dislikes';
 const GUEST_RECENT_KEY = 'mo_games_guest_recent';
 
 function parseRoute(pathname: string): RouteState {
   if (pathname === '/admin' || pathname.startsWith('/admin/')) {
     return { view: 'admin' };
   }
-  const playMatch = pathname.match(/^\/play\/([a-zA-Z0-9_\-]+)$/);
+  const playMatch = pathname.match(/^\/play\/([a-zA-Z0-9_\-]+)\/?$/);
   if (playMatch) {
     return { view: 'play', gameId: playMatch[1] };
   }
@@ -65,6 +76,25 @@ function readGuestLikes(): string[] {
 function writeGuestLikes(ids: Iterable<string>): void {
   try {
     window.localStorage.setItem(GUEST_LIKES_KEY, JSON.stringify(Array.from(ids)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readGuestDislikes(): string[] {
+  try {
+    const raw = window.localStorage.getItem(GUEST_DISLIKES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeGuestDislikes(ids: Iterable<string>): void {
+  try {
+    window.localStorage.setItem(GUEST_DISLIKES_KEY, JSON.stringify(Array.from(ids)));
   } catch {
     // Ignore storage quota errors
   }
@@ -95,9 +125,12 @@ export default function App() {
     parseRoute(window.location.pathname)
   );
   const [games, setGames] = useState<GameRecord[]>([]);
+  const [categories, setCategories] = useState<CategoryDefinition[]>(() => [...GAME_CATEGORIES]);
   const [siteSettings, setSiteSettings] = useState<SiteSettings | null>(null);
   const [ads, setAds] = useState<GameAdRecord[]>([]);
   const [supportModalOpen, setSupportModalOpen] = useState(false);
+  const [sitePopupStage, setSitePopupStage] = useState<LaunchPopupStage>('ready');
+  const [sitePopupCompleted, setSitePopupCompleted] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -106,6 +139,9 @@ export default function App() {
   const [playerSyncBusy, setPlayerSyncBusy] = useState(false);
   const [playerAuthError, setPlayerAuthError] = useState<string | null>(null);
   const [likedIds, setLikedIds] = useState<Set<string>>(() => new Set(readGuestLikes()));
+  const [dislikedIds, setDislikedIds] = useState<Set<string>>(
+    () => new Set(readGuestDislikes())
+  );
   const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() => readGuestRecent());
   const [sortMode, setSortMode] = useState<CatalogSortMode>('smart');
   const [deviceTarget, setDeviceTarget] = useState<DeviceTarget>(() =>
@@ -133,6 +169,24 @@ export default function App() {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
+
+  // Show Telegram -> Support popup once 10 seconds after entering the storefront
+  useEffect(() => {
+    if (
+      !shouldScheduleSiteEntryPopup({
+        view: route.view,
+        completedThisVisit: sitePopupCompleted,
+        stage: sitePopupStage,
+        search: window.location.search,
+      })
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setSitePopupStage('telegram');
+    }, SITE_ENTRY_POPUP_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [route.view, sitePopupCompleted, sitePopupStage]);
 
   // Listen to browser navigation
   useEffect(() => {
@@ -213,6 +267,11 @@ export default function App() {
     fetchPublicAds()
       .then((list) => setAds(list))
       .catch(() => undefined);
+    fetchPublicCategories()
+      .then((list) => {
+        if (list.length > 0) setCategories(list);
+      })
+      .catch(() => undefined);
   }, []);
 
   const loadGames = useCallback(async () => {
@@ -260,7 +319,7 @@ export default function App() {
         navigate('/');
         setTimeout(() => {
           document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
-        }, 80);
+        }, 120);
         return;
       }
       if (sectionId === 'top') {
@@ -303,8 +362,10 @@ export default function App() {
   const handleToggleLike = useCallback(
     (gameId: string) => {
       const currentlyLiked = likedIds.has(gameId);
+      const currentlyDisliked = dislikedIds.has(gameId);
       const nextLiked = !currentlyLiked;
       const action = nextLiked ? 'like' : 'unlike';
+      const removeDislike = nextLiked && currentlyDisliked;
 
       const nextSet = new Set(likedIds);
       if (nextLiked) {
@@ -315,22 +376,32 @@ export default function App() {
       setLikedIds(nextSet);
       writeGuestLikes(nextSet);
 
+      if (removeDislike) {
+        const nextDislikes = new Set(dislikedIds);
+        nextDislikes.delete(gameId);
+        setDislikedIds(nextDislikes);
+        writeGuestDislikes(nextDislikes);
+      }
+
       setGames((prev) =>
         prev.map((g) =>
           g.id === gameId
             ? {
                 ...g,
                 likesCount: Math.max(0, (g.likesCount || 0) + (nextLiked ? 1 : -1)),
+                dislikesCount: removeDislike
+                  ? Math.max(0, (g.dislikesCount || 0) - 1)
+                  : g.dislikesCount || 0,
               }
             : g
         )
       );
 
-      toggleGameLike(gameId, action)
-        .then((serverLikesCount) => {
+      toggleGameLike(gameId, action, removeDislike)
+        .then(({ likesCount, dislikesCount }) => {
           setGames((prev) =>
             prev.map((g) =>
-              g.id === gameId ? { ...g, likesCount: serverLikesCount } : g
+              g.id === gameId ? { ...g, likesCount, dislikesCount } : g
             )
           );
         })
@@ -342,7 +413,82 @@ export default function App() {
         );
       }
     },
-    [likedIds, playerUser]
+    [likedIds, dislikedIds, playerUser]
+  );
+
+  const handleToggleDislike = useCallback(
+    (gameId: string) => {
+      const currentlyDisliked = dislikedIds.has(gameId);
+      const currentlyLiked = likedIds.has(gameId);
+      const nextDisliked = !currentlyDisliked;
+      const action = nextDisliked ? 'dislike' : 'undislike';
+      const removeLike = nextDisliked && currentlyLiked;
+
+      const nextSet = new Set(dislikedIds);
+      if (nextDisliked) {
+        nextSet.add(gameId);
+      } else {
+        nextSet.delete(gameId);
+      }
+      setDislikedIds(nextSet);
+      writeGuestDislikes(nextSet);
+
+      if (removeLike) {
+        const nextLikes = new Set(likedIds);
+        nextLikes.delete(gameId);
+        setLikedIds(nextLikes);
+        writeGuestLikes(nextLikes);
+        if (playerUser?.emailVerified) {
+          void syncLikeToFirestore(playerUser.uid, gameId, false).catch(
+            () => undefined
+          );
+        }
+      }
+
+      setGames((prev) =>
+        prev.map((g) =>
+          g.id === gameId
+            ? {
+                ...g,
+                dislikesCount: Math.max(
+                  0,
+                  (g.dislikesCount || 0) + (nextDisliked ? 1 : -1)
+                ),
+                likesCount: removeLike
+                  ? Math.max(0, (g.likesCount || 0) - 1)
+                  : g.likesCount || 0,
+              }
+            : g
+        )
+      );
+
+      toggleGameDislike(gameId, action, removeLike)
+        .then(({ likesCount, dislikesCount }) => {
+          setGames((prev) =>
+            prev.map((g) =>
+              g.id === gameId ? { ...g, likesCount, dislikesCount } : g
+            )
+          );
+        })
+        .catch(() => undefined);
+    },
+    [dislikedIds, likedIds, playerUser]
+  );
+
+  const handleSessionRecorded = useCallback(
+    (
+      gameId: string,
+      stats: {
+        totalPlayDurationSec: number;
+        playSessionsCount: number;
+        maxPlayDurationSec: number;
+      }
+    ) => {
+      setGames((prev) =>
+        prev.map((g) => (g.id === gameId ? { ...g, ...stats } : g))
+      );
+    },
+    []
   );
 
   const handlePlayRecorded = useCallback(
@@ -389,6 +535,8 @@ export default function App() {
     return (
       <AdminDashboard
         lang={lang}
+        categories={categories}
+        onCategoriesChanged={(nextCategories) => setCategories(nextCategories)}
         onToggleLang={toggleLang}
         onBackHome={() => navigate('/')}
         onCatalogUpdated={() => void loadGames()}
@@ -404,9 +552,11 @@ export default function App() {
           gameId={route.gameId}
           initialGame={initialGame}
           allGames={games}
+          categories={categories}
           ads={ads}
           siteSettings={siteSettings}
           likedIds={likedIds}
+          dislikedIds={dislikedIds}
           recentPlays={recentPlays}
           deviceTarget={deviceTarget}
           lang={lang}
@@ -414,7 +564,9 @@ export default function App() {
           onBackHome={() => navigate('/')}
           onNavigateGame={(id) => navigate(`/play/${id}`)}
           onToggleLike={handleToggleLike}
+          onToggleDislike={handleToggleDislike}
           onPlayRecorded={handlePlayRecorded}
+          onSessionRecorded={handleSessionRecorded}
           onOpenSupport={() => setSupportModalOpen(true)}
         />
         {supportModalOpen && (
@@ -442,7 +594,23 @@ export default function App() {
         onOpenSupport={() => setSupportModalOpen(true)}
       />
 
-      {supportModalOpen && (
+      {sitePopupStage !== 'ready' && (
+        <StartupLaunchPopups
+          stage={sitePopupStage}
+          lang={lang}
+          gameTitle={t.brand}
+          siteSettings={siteSettings}
+          onContinueFromTelegram={() =>
+            setSitePopupStage((prev) => getNextSitePopupStage(prev))
+          }
+          onFinishSupport={() => {
+            setSitePopupStage('ready');
+            setSitePopupCompleted(true);
+          }}
+        />
+      )}
+
+      {supportModalOpen && sitePopupStage === 'ready' && (
         <StartupLaunchPopups
           stage="support"
           standaloneSupport
@@ -457,6 +625,7 @@ export default function App() {
       <div className="flex-1">
         <StorefrontHome
           games={games}
+          categories={categories}
           loading={loading}
           error={error}
           lang={lang}
@@ -465,10 +634,12 @@ export default function App() {
           playerSyncBusy={playerSyncBusy}
           playerAuthError={playerAuthError}
           likedIds={likedIds}
+          dislikedIds={dislikedIds}
           recentPlays={recentPlays}
           sortMode={sortMode}
           onChangeSortMode={setSortMode}
           onToggleLike={handleToggleLike}
+          onToggleDislike={handleToggleDislike}
           onPlayerGoogleSignIn={() => void handlePlayerGoogleSignIn()}
           onPlayerSignOut={() => void handlePlayerSignOut()}
           onToggleLang={toggleLang}

@@ -31,7 +31,7 @@ service cloud.firestore {
     }
 
     function isValidCategory(cat) {
-      return cat in ['action', 'adventure', 'puzzle', 'racing', 'sports', 'strategy'];
+      return cat is string && cat.size() >= 1 && cat.size() <= 48 && cat.matches('^[a-z0-9_\\-]+$');
     }
 
     function isValidPlayerProfile(data) {

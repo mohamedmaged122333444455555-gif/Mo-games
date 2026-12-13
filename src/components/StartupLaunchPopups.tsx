@@ -169,7 +169,7 @@ export function StartupLaunchPopups({
           <div className="p-6 space-y-5 text-center">
             <p className="text-sm sm:text-base text-slate-200 leading-relaxed font-medium">
               {lang === 'ar'
-                ? 'كن أول من يعرف التحديثات والمميزات الجديدة، وساعدنا في تطوير اللعبة!'
+                ? 'كن أول من يعرف التحديثات والألعاب الجديدة، وساعدنا في تطوير المنصة!'
                 : 'Be the first to get new updates, games, and community announcements!'}
             </p>
 
@@ -257,7 +257,7 @@ export function StartupLaunchPopups({
             <VodafoneCashLogo />
           </div>
           <h2 className="text-xl font-extrabold">
-            {lang === 'ar' ? 'ادعم مطور اللعبة ❤️' : 'Support Developer ❤️'}
+            {lang === 'ar' ? 'ادعم مطور المنصة ❤️' : 'Support Developer ❤️'}
           </h2>
           <p className="text-xs sm:text-sm text-rose-100 leading-relaxed whitespace-pre-line">
             {siteSettings?.supportNote
@@ -412,8 +412,8 @@ export function StartupLaunchPopups({
                     ? 'إغلاق'
                     : 'Close'
                   : lang === 'ar'
-                    ? 'تخطي والدخول للعبة'
-                    : 'Skip'}
+                    ? 'تخطي ومتابعة التصفح'
+                    : 'Skip & Continue'}
               </span>
             </button>
           </div>
