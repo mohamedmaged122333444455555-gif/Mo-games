@@ -76,6 +76,7 @@ import {
   getDurationTierLabel,
 } from '../lib/playDurationAlgorithm.ts';
 import { getCrossPromoGames } from '../lib/recommendationAlgorithm.ts';
+import type { SiteInfoTab } from '../lib/siteInfoContent.ts';
 import { GameCover } from './GameCover.tsx';
 import { GameCard } from './GameCard.tsx';
 import { TelegramLogo } from './StartupLaunchPopups.tsx';
@@ -107,6 +108,7 @@ interface GamePlayerPageProps {
     }
   ) => void;
   onOpenSupport?: () => void;
+  onOpenSiteInfo?: (tab: SiteInfoTab) => void;
 }
 
 const DEFAULT_TELEGRAM_URL = 'https://t.me/gamesmohamed1';
@@ -131,6 +133,7 @@ export function GamePlayerPage({
   onPlayRecorded,
   onSessionRecorded,
   onOpenSupport,
+  onOpenSiteInfo,
 }: GamePlayerPageProps) {
   const t = UI_COPY[lang];
   const [game, setGame] = useState<GameRecord | null>(initialGame || null);
@@ -1616,6 +1619,59 @@ export function GamePlayerPage({
             </div>
           </div>
         </div>
+      )}
+
+      {!isExpanded && (
+        <footer
+          data-testid="player-site-footer"
+          className="mt-10 border-t border-white/8 bg-[#090C12]"
+        >
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
+            <p>{t.footerCopy}</p>
+            {onOpenSiteInfo && (
+              <nav
+                aria-label={lang === 'ar' ? 'معلومات وسياسات الموقع' : 'Site policies and info'}
+                className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 font-semibold text-slate-300"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenSiteInfo('about')}
+                  className="hover:text-amber-300 transition-colors py-1 cursor-pointer"
+                >
+                  {t.footerAboutLink}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenSiteInfo('faq')}
+                  className="hover:text-amber-300 transition-colors py-1 cursor-pointer"
+                >
+                  {t.footerFaqLink}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenSiteInfo('safety')}
+                  className="hover:text-amber-300 transition-colors py-1 cursor-pointer"
+                >
+                  {t.footerSafetyLink}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenSiteInfo('privacy')}
+                  className="hover:text-amber-300 transition-colors py-1 cursor-pointer"
+                >
+                  {t.footerPrivacyLink}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenSiteInfo('copyright')}
+                  className="hover:text-amber-300 transition-colors py-1 cursor-pointer"
+                >
+                  {t.footerCopyrightLink}
+                </button>
+              </nav>
+            )}
+          </div>
+        </footer>
       )}
     </div>
   );

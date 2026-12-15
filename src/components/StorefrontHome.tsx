@@ -43,6 +43,7 @@ import { recordGameImpressions } from '../lib/apiClient.ts';
 import { getCategoryLabel, UI_COPY } from '../lib/i18n.ts';
 import { GameCard } from './GameCard.tsx';
 import { GameCover } from './GameCover.tsx';
+import { PWAInstallStorefrontBanner } from './PWAInstallPrompt.tsx';
 
 interface StorefrontHomeProps {
   games: GameRecord[];
@@ -71,6 +72,11 @@ interface StorefrontHomeProps {
   onToggleLang: () => void;
   onPlayGame: (gameId: string) => void;
   onNavigateAdmin: () => void;
+  showInstallBanner?: boolean;
+  isInstallable?: boolean;
+  onInstallApp?: () => void;
+  onOpenInstallDetails?: () => void;
+  onDismissInstallBanner?: () => void;
 }
 
 export function StorefrontHome({
@@ -99,6 +105,11 @@ export function StorefrontHome({
   onToggleLang,
   onPlayGame,
   onNavigateAdmin,
+  showInstallBanner = false,
+  isInstallable = false,
+  onInstallApp,
+  onOpenInstallDetails,
+  onDismissInstallBanner,
 }: StorefrontHomeProps) {
   const t = UI_COPY[lang];
   const [internalSearchQuery, setInternalSearchQuery] = useState('');
@@ -427,6 +438,16 @@ export function StorefrontHome({
           </p>
         )}
       </section>
+
+      {showInstallBanner && onInstallApp && onOpenInstallDetails && onDismissInstallBanner && (
+        <PWAInstallStorefrontBanner
+          lang={lang}
+          isInstallable={isInstallable}
+          onInstallOrOpenGuide={onInstallApp}
+          onOpenDetails={onOpenInstallDetails}
+          onDismiss={onDismissInstallBanner}
+        />
+      )}
 
       {/* Search, Category & Device Compatibility Filter Bar */}
       <section

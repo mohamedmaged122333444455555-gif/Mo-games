@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Download,
   Eye,
   Gamepad2,
   Heart,
@@ -39,6 +40,8 @@ interface HeaderProps {
   onOpenSupport: () => void;
   onOpenAuthModal?: (mode?: 'login' | 'register' | 'choose_username') => void;
   onLogout?: () => void;
+  showInstallButton?: boolean;
+  onOpenInstallModal?: () => void;
 }
 
 const DEFAULT_TELEGRAM_URL = 'https://t.me/gamesmohamed1';
@@ -56,6 +59,8 @@ export function Header({
   onOpenSupport,
   onOpenAuthModal,
   onLogout,
+  showInstallButton = false,
+  onOpenInstallModal,
 }: HeaderProps) {
   const t = UI_COPY[lang];
   const [searchOpen, setSearchOpen] = useState(false);
@@ -178,6 +183,20 @@ export function Header({
             <Search className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span className="hidden lg:inline">{t.headerSearchOpenBtn}</span>
           </button>
+
+          {showInstallButton && onOpenInstallModal && (
+            <button
+              type="button"
+              data-testid="header-install-btn"
+              aria-label={t.pwaInstallBtn}
+              title={t.pwaInstallBtn}
+              onClick={onOpenInstallModal}
+              className="inline-flex items-center justify-center gap-1.5 px-2 sm:px-2.5 min-h-[36px] sm:min-h-[38px] min-w-[36px] sm:min-w-[38px] rounded-lg bg-[#111722] hover:bg-[#171F2E] border border-amber-500/35 text-amber-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="hidden xl:inline">{t.pwaInstallBtn}</span>
+            </button>
+          )}
 
           {accountUser ? (
             <div className="flex items-center gap-1 sm:gap-1.5">

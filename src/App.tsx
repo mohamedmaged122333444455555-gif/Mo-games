@@ -48,6 +48,15 @@ import {
   getNextSitePopupStage,
   shouldScheduleSiteEntryPopup,
 } from './lib/sitePopupLogic.ts';
+import {
+  canOfferInstallBanner,
+  readInstallBannerDismissed,
+  usePWAInstall,
+  writeInstallBannerDismissed,
+} from './lib/pwaInstall.ts';
+import { OfflineIndicator, PWAInstallDialog } from './components/PWAInstallPrompt.tsx';
+import { SiteInfoModal } from './components/SiteInfoModal.tsx';
+import type { SiteInfoTab } from './lib/siteInfoContent.ts';
 
 type RouteState =
   | { view: 'home' }
@@ -155,6 +164,13 @@ export default function App() {
   const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() => readGuestRecent());
   const [sortMode, setSortMode] = useState<CatalogSortMode>('smart');
   const [searchQuery, setSearchQuery] = useState('');
+  const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [siteInfoOpen, setSiteInfoOpen] = useState(false);
+  const [siteInfoTab, setSiteInfoTab] = useState<SiteInfoTab>('about');
+  const [installBannerDismissed, setInstallBannerDismissed] = useState<boolean>(() =>
+    readInstallBannerDismissed()
+  );
+  const pwaInstall = usePWAInstall();
   const [deviceTarget, setDeviceTarget] = useState<DeviceTarget>(() =>
     detectDeviceTarget(
       window.innerWidth,
@@ -593,6 +609,32 @@ export default function App() {
     [playerUser]
   );
 
+  const handleInstallAction = useCallback(async () => {
+    if (pwaInstall.isInstallable) {
+      const accepted = await pwaInstall.install();
+      if (!accepted) {
+        setInstallModalOpen(true);
+      }
+      return;
+    }
+    setInstallModalOpen(true);
+  }, [pwaInstall]);
+
+  const handleDismissInstallBanner = useCallback(() => {
+    setInstallBannerDismissed(true);
+    writeInstallBannerDismissed(true);
+  }, []);
+
+  const showInstallBanner = canOfferInstallBanner({
+    isInstalled: pwaInstall.isInstalled,
+    dismissed: installBannerDismissed,
+  });
+
+  const handleOpenSiteInfo = useCallback((tab: SiteInfoTab) => {
+    setSiteInfoTab(tab);
+    setSiteInfoOpen(true);
+  }, []);
+
   const t = UI_COPY[lang];
 
   if (route.view === 'admin') {
@@ -648,6 +690,7 @@ export default function App() {
           onPlayRecorded={handlePlayRecorded}
           onSessionRecorded={handleSessionRecorded}
           onOpenSupport={() => setSupportModalOpen(true)}
+          onOpenSiteInfo={handleOpenSiteInfo}
         />
         {supportModalOpen && (
           <StartupLaunchPopups
@@ -660,6 +703,14 @@ export default function App() {
             onFinishSupport={() => setSupportModalOpen(false)}
           />
         )}
+        <SiteInfoModal
+          open={siteInfoOpen}
+          activeTab={siteInfoTab}
+          lang={lang}
+          siteSettings={siteSettings}
+          onSelectTab={setSiteInfoTab}
+          onClose={() => setSiteInfoOpen(false)}
+        />
       </>
     );
   }
@@ -679,6 +730,28 @@ export default function App() {
         onOpenSupport={() => setSupportModalOpen(true)}
         onOpenAuthModal={handleOpenAuthModal}
         onLogout={() => void handlePlayerSignOut()}
+        showInstallButton={!pwaInstall.isInstalled}
+        onOpenInstallModal={() => setInstallModalOpen(true)}
+      />
+
+      <PWAInstallDialog
+        open={installModalOpen}
+        lang={lang}
+        isInstallable={pwaInstall.isInstallable}
+        isIOS={pwaInstall.isIOS}
+        onInstall={pwaInstall.install}
+        onClose={() => setInstallModalOpen(false)}
+      />
+
+      <OfflineIndicator lang={lang} />
+
+      <SiteInfoModal
+        open={siteInfoOpen}
+        activeTab={siteInfoTab}
+        lang={lang}
+        siteSettings={siteSettings}
+        onSelectTab={setSiteInfoTab}
+        onClose={() => setSiteInfoOpen(false)}
       />
 
       <AuthModal
@@ -747,20 +820,81 @@ export default function App() {
           onToggleLang={toggleLang}
           onPlayGame={(id) => navigate(`/play/${id}`)}
           onNavigateAdmin={() => navigate('/admin')}
+          showInstallBanner={showInstallBanner}
+          isInstallable={pwaInstall.isInstallable}
+          onInstallApp={() => void handleInstallAction()}
+          onOpenInstallDetails={() => setInstallModalOpen(true)}
+          onDismissInstallBanner={handleDismissInstallBanner}
         />
       </div>
 
-      <footer className="border-t border-white/8 bg-[#090C12]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
-          <p>{t.footerCopy}</p>
-          <div className="flex items-center gap-5">
-            <button
-              type="button"
-              onClick={toggleLang}
-              className="hover:text-slate-100 transition-colors cursor-pointer"
+      <footer data-testid="site-footer" className="border-t border-white/8 bg-[#090C12]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-7 space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-white/8">
+            <div className="space-y-1 max-w-2xl">
+              <p className="text-sm font-bold text-slate-100">{t.brand}</p>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {t.heroSubtitle}
+              </p>
+            </div>
+            <nav
+              aria-label={lang === 'ar' ? 'معلومات وسياسات الموقع' : 'Site policies and info'}
+              className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-semibold text-slate-300"
             >
-              {lang === 'ar' ? 'English' : 'العربية'}
-            </button>
+              <button
+                type="button"
+                data-testid="footer-link-about"
+                onClick={() => handleOpenSiteInfo('about')}
+                className="hover:text-amber-300 transition-colors py-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {t.footerAboutLink}
+              </button>
+              <button
+                type="button"
+                data-testid="footer-link-faq"
+                onClick={() => handleOpenSiteInfo('faq')}
+                className="hover:text-amber-300 transition-colors py-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {t.footerFaqLink}
+              </button>
+              <button
+                type="button"
+                data-testid="footer-link-safety"
+                onClick={() => handleOpenSiteInfo('safety')}
+                className="hover:text-amber-300 transition-colors py-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {t.footerSafetyLink}
+              </button>
+              <button
+                type="button"
+                data-testid="footer-link-privacy"
+                onClick={() => handleOpenSiteInfo('privacy')}
+                className="hover:text-amber-300 transition-colors py-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {t.footerPrivacyLink}
+              </button>
+              <button
+                type="button"
+                data-testid="footer-link-copyright"
+                onClick={() => handleOpenSiteInfo('copyright')}
+                className="hover:text-amber-300 transition-colors py-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {t.footerCopyrightLink}
+              </button>
+            </nav>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-400">
+            <p data-testid="footer-copyright">{t.footerCopy}</p>
+            <div className="flex items-center gap-5">
+              <button
+                type="button"
+                onClick={toggleLang}
+                className="hover:text-slate-100 transition-colors cursor-pointer"
+              >
+                {lang === 'ar' ? 'English' : 'العربية'}
+              </button>
+            </div>
           </div>
         </div>
       </footer>
