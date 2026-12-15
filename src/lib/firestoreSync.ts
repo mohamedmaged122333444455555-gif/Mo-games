@@ -41,6 +41,9 @@ export async function fetchPublishedGamesFromFirestore(): Promise<GameRecord[]> 
         id: d.id,
         title: String(data.title || ''),
         description: String(data.description || ''),
+        developerName: typeof data.developerName === 'string' ? data.developerName : '',
+        version: typeof data.version === 'string' ? data.version : '',
+        releaseNotes: typeof data.releaseNotes === 'string' ? data.releaseNotes : '',
         category: data.category,
         coverUrl: String(data.coverUrl || ''),
         entryUrl: String(data.entryUrl || ''),
@@ -133,10 +136,53 @@ export async function fetchPlayerProgress(uid: string): Promise<PlayerCloudProgr
   };
 }
 
+export async function checkFirestoreUsernameAvailable(
+  usernameKey: string
+): Promise<boolean> {
+  if (!usernameKey) return false;
+  const path = `usernames/${usernameKey}`;
+  try {
+    const snap = await getDoc(doc(db, 'usernames', usernameKey));
+    return !snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function reserveUsernameInFirestore(
+  user: User,
+  username: string,
+  usernameLower: string,
+  usernameSkeleton: string
+): Promise<void> {
+  if (!user.emailVerified) return;
+  const path = `usernames/${usernameLower}`;
+  try {
+    const existing = await getDoc(doc(db, 'usernames', usernameLower));
+    if (existing.exists()) {
+      if (existing.data().uid === user.uid) return;
+      throw new Error('USERNAME_TAKEN');
+    }
+    await setDoc(doc(db, 'usernames', usernameLower), {
+      username,
+      usernameLower,
+      usernameSkeleton,
+      uid: user.uid,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'USERNAME_TAKEN') {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
 export async function syncPlayerProfile(
   user: User,
   totalPlays: number,
-  lastPlayedGameId: string
+  lastPlayedGameId: string,
+  username?: string
 ): Promise<void> {
   if (!user.emailVerified) return;
   const path = `users/${user.uid}`;
@@ -144,15 +190,20 @@ export async function syncPlayerProfile(
   const photoUrl = (user.photoURL || '').slice(0, 1000);
   const safeTotalPlays = Math.max(0, Math.floor(Number(totalPlays) || 0));
   const safeLastId = (lastPlayedGameId || '').slice(0, 128);
+  const safeUsername = typeof username === 'string' ? username.trim().slice(0, 24) : '';
 
   try {
-    await setDoc(doc(db, 'users', user.uid), {
+    const payload: Record<string, unknown> = {
       displayName,
       photoUrl,
       totalPlays: safeTotalPlays,
       lastPlayedGameId: safeLastId,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (safeUsername) {
+      payload.username = safeUsername;
+    }
+    await setDoc(doc(db, 'users', user.uid), payload, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

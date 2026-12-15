@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -9,9 +9,11 @@ import {
   FolderPlus,
   Link2,
   Pencil,
+  Search,
   ThumbsDown,
   ThumbsUp,
   Trash2,
+  UserPlus,
   X,
 } from 'lucide-react';
 import {
@@ -21,22 +23,32 @@ import {
 } from '../types/game.ts';
 import type {
   CategoryDefinition,
+  DeveloperDefinition,
   DeviceCompatibility,
   GameCategory,
   GameOrientation,
   GameSourceType,
   Language,
 } from '../types/game.ts';
-import type { AdminGameRecord } from '../lib/apiClient.ts';
+import type { AdminGameRecord, UploadProgressInfo } from '../lib/apiClient.ts';
 import {
   createAdminCategory,
+  createAdminDeveloper,
   deleteAdminGame,
   reorderAdminGames,
   updateAdminGame,
 } from '../lib/apiClient.ts';
 import { normalizeImageToSquare1x1 } from '../lib/imageCropper.ts';
-import { computeCtrPercent, reorderGameIds } from '../lib/catalogLogic.ts';
 import {
+  bumpGameVersion,
+  computeCtrPercent,
+  filterDevelopersList,
+  reorderGameIds,
+  resolveGameDeveloperName,
+} from '../lib/catalogLogic.ts';
+import {
+  DEVELOPER_NAME_AR,
+  DEVELOPER_NAME_EN,
   formatBytes,
   formatShortDate,
   getCategoryLabel,
@@ -53,18 +65,27 @@ import { GameCover } from './GameCover.tsx';
 interface AdminManageGamesProps {
   games: AdminGameRecord[];
   categories?: readonly CategoryDefinition[];
+  developers?: readonly DeveloperDefinition[];
+  defaultDeveloperName?: string;
   lang: Language;
   onCategoriesChanged?: (nextCategories: CategoryDefinition[]) => void;
+  onDevelopersChanged?: (nextDevelopers: DeveloperDefinition[]) => void;
   onGamesChanged: (nextGames: AdminGameRecord[]) => void;
 }
 
 export function AdminManageGames({
   games,
   categories = GAME_CATEGORIES,
+  developers = [],
+  defaultDeveloperName,
   lang,
   onCategoriesChanged,
+  onDevelopersChanged,
   onGamesChanged,
 }: AdminManageGamesProps) {
+  const fallbackDev =
+    defaultDeveloperName?.trim() ||
+    (lang === 'ar' ? DEVELOPER_NAME_AR : DEVELOPER_NAME_EN);
   const t = UI_COPY[lang];
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -72,6 +93,10 @@ export function AdminManageGames({
   const [editingGame, setEditingGame] = useState<AdminGameRecord | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editDeveloperName, setEditDeveloperName] = useState('');
+  const [editVersion, setEditVersion] = useState('');
+  const [editReleaseNotes, setEditReleaseNotes] = useState('');
+  const [editCreatedAt, setEditCreatedAt] = useState('');
   const [editCategory, setEditCategory] = useState<GameCategory>('action');
   const [editOrientation, setEditOrientation] = useState<GameOrientation>('responsive');
   const [editDeviceCompat, setEditDeviceCompat] = useState<DeviceCompatibility>('both');
@@ -81,11 +106,56 @@ export function AdminManageGames({
   const [editGameUrl, setEditGameUrl] = useState('');
   const [editZipFile, setEditZipFile] = useState<File | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editProgress, setEditProgress] = useState<UploadProgressInfo | null>(null);
+  const [manualVersionTouched, setManualVersionTouched] = useState(false);
+  const [editBaseline, setEditBaseline] = useState<{
+    title: string;
+    description: string;
+    developerName: string;
+    version: string;
+    releaseNotes: string;
+    createdAt: string;
+    category: GameCategory;
+    orientation: GameOrientation;
+    deviceCompat: DeviceCompatibility;
+    sourceType: GameSourceType;
+    gameUrl: string;
+  } | null>(null);
 
   // Quick create category inside Edit Modal
   const [editNewCatOpen, setEditNewCatOpen] = useState(false);
   const [editNewCatAr, setEditNewCatAr] = useState('');
   const [creatingCat, setCreatingCat] = useState(false);
+
+  // Quick create developer & search inside Edit Modal
+  const [editNewDevOpen, setEditNewDevOpen] = useState(false);
+  const [editNewDevName, setEditNewDevName] = useState('');
+  const [creatingDev, setCreatingDev] = useState(false);
+  const [editDeveloperSearch, setEditDeveloperSearch] = useState('');
+
+  const editDeveloperOptions = useMemo(() => {
+    const out: DeveloperDefinition[] = [];
+    const seen = new Set<string>();
+    const addOption = (opt: DeveloperDefinition) => {
+      const trimmed = opt.name.trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ ...opt, name: trimmed });
+    };
+    addOption({ id: 'default', name: fallbackDev, isCustom: false });
+    for (const d of developers) addOption(d);
+    if (editDeveloperName.trim()) {
+      addOption({ id: 'selected', name: editDeveloperName.trim(), isCustom: false });
+    }
+    return out;
+  }, [developers, fallbackDev, editDeveloperName]);
+
+  const filteredEditDeveloperOptions = useMemo(() => {
+    const base = editDeveloperOptions.filter((d) => d.id !== 'selected');
+    return filterDevelopersList(base, editDeveloperSearch);
+  }, [editDeveloperOptions, editDeveloperSearch]);
 
   const [previewGame, setPreviewGame] = useState<AdminGameRecord | null>(null);
   const [confirmDeleteGame, setConfirmDeleteGame] = useState<AdminGameRecord | null>(
@@ -110,23 +180,97 @@ export function AdminManageGames({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editingGame, previewGame, confirmDeleteGame]);
 
+  const hasEditDataChanged = useMemo(() => {
+    if (!editBaseline) return false;
+    return (
+      editTitle.trim() !== editBaseline.title ||
+      editDescription.trim() !== editBaseline.description ||
+      (editDeveloperName.trim() || fallbackDev) !== editBaseline.developerName ||
+      editReleaseNotes.trim() !== editBaseline.releaseNotes ||
+      editCreatedAt.trim() !== editBaseline.createdAt ||
+      editCategory !== editBaseline.category ||
+      editOrientation !== editBaseline.orientation ||
+      editDeviceCompat !== editBaseline.deviceCompat ||
+      editSourceType !== editBaseline.sourceType ||
+      (editSourceType === 'url' && editGameUrl.trim() !== editBaseline.gameUrl) ||
+      Boolean(editCoverFile) ||
+      Boolean(editZipFile)
+    );
+  }, [
+    editBaseline,
+    editTitle,
+    editDescription,
+    editDeveloperName,
+    fallbackDev,
+    editReleaseNotes,
+    editCreatedAt,
+    editCategory,
+    editOrientation,
+    editDeviceCompat,
+    editSourceType,
+    editGameUrl,
+    editCoverFile,
+    editZipFile,
+  ]);
+
+  useEffect(() => {
+    if (!editingGame || !editBaseline || manualVersionTouched) return;
+    const expectedVersion = hasEditDataChanged
+      ? bumpGameVersion(editBaseline.version)
+      : editBaseline.version;
+    setEditVersion((prev) => (prev === expectedVersion ? prev : expectedVersion));
+  }, [editingGame, editBaseline, manualVersionTouched, hasEditDataChanged]);
+
   const openEditModal = (game: AdminGameRecord) => {
     setError(null);
+    setEditDeveloperSearch('');
     const isUrl =
       game.sourceType === 'url' || isSafeExternalGameUrl(game.entryUrl);
+    const initialDev = resolveGameDeveloperName(game, fallbackDev);
+    const initialVersion = (game.version || '1.0').trim() || '1.0';
+    const initialCreatedAt =
+      game.createdAt && !Number.isNaN(Date.parse(game.createdAt))
+        ? new Date(game.createdAt).toISOString().slice(0, 10)
+        : '';
+    const initialOrientation = game.orientation || 'responsive';
+    const initialDeviceCompat = game.deviceCompatibility || 'both';
+    const initialSourceType: GameSourceType = isUrl ? 'url' : 'zip';
+    const initialGameUrl = isUrl ? game.entryUrl : '';
+
     setEditingGame(game);
     setEditTitle(game.title);
     setEditDescription(game.description);
+    setEditDeveloperName(initialDev);
+    setEditVersion(initialVersion);
+    setEditReleaseNotes(game.releaseNotes || '');
+    setEditCreatedAt(initialCreatedAt);
     setEditCategory(game.category);
-    setEditOrientation(game.orientation || 'responsive');
-    setEditDeviceCompat(game.deviceCompatibility || 'both');
+    setEditOrientation(initialOrientation);
+    setEditDeviceCompat(initialDeviceCompat);
     setEditCoverFile(null);
     setEditCoverPreviewUrl(null);
-    setEditSourceType(isUrl ? 'url' : 'zip');
-    setEditGameUrl(isUrl ? game.entryUrl : '');
+    setEditSourceType(initialSourceType);
+    setEditGameUrl(initialGameUrl);
     setEditZipFile(null);
+    setEditProgress(null);
+    setManualVersionTouched(false);
+    setEditBaseline({
+      title: game.title.trim(),
+      description: game.description.trim(),
+      developerName: initialDev.trim() || fallbackDev,
+      version: initialVersion,
+      releaseNotes: (game.releaseNotes || '').trim(),
+      createdAt: initialCreatedAt,
+      category: game.category,
+      orientation: initialOrientation,
+      deviceCompat: initialDeviceCompat,
+      sourceType: initialSourceType,
+      gameUrl: initialGameUrl.trim(),
+    });
     setEditNewCatOpen(false);
     setEditNewCatAr('');
+    setEditNewDevOpen(false);
+    setEditNewDevName('');
   };
 
   const handleEditCoverChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -197,6 +341,24 @@ export function AdminManageGames({
     }
   };
 
+  const handleQuickCreateDeveloper = async () => {
+    const name = editNewDevName.trim();
+    if (!name) return;
+    setError(null);
+    setCreatingDev(true);
+    try {
+      const res = await createAdminDeveloper({ name });
+      onDevelopersChanged?.(res.developers);
+      setEditDeveloperName(res.developer.name);
+      setEditNewDevName('');
+      setEditNewDevOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create developer');
+    } finally {
+      setCreatingDev(false);
+    }
+  };
+
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingGame) return;
@@ -212,11 +374,25 @@ export function AdminManageGames({
     }
 
     setSavingEdit(true);
+    const estimatedBytes =
+      (editCoverFile?.size || 0) + (editSourceType !== 'url' && editZipFile ? editZipFile.size : 0);
+    setEditProgress({
+      percent: 8,
+      loadedBytes: 0,
+      totalBytes: estimatedBytes,
+      stage: 'uploading',
+    });
 
     try {
       const formData = new FormData();
       formData.append('title', editTitle.trim());
       formData.append('description', editDescription.trim());
+      formData.append('developerName', editDeveloperName.trim() || fallbackDev);
+      formData.append('version', editVersion.trim() || '1.0');
+      formData.append('releaseNotes', editReleaseNotes.trim());
+      if (editCreatedAt.trim() && (!editBaseline || editCreatedAt.trim() !== editBaseline.createdAt)) {
+        formData.append('createdAt', new Date(`${editCreatedAt.trim()}T12:00:00.000Z`).toISOString());
+      }
       formData.append('category', editCategory);
       formData.append('orientation', editOrientation);
       formData.append('deviceCompatibility', editDeviceCompat);
@@ -228,7 +404,7 @@ export function AdminManageGames({
         formData.append('gameZip', editZipFile);
       }
 
-      const updated = await updateAdminGame(editingGame.id, formData);
+      const updated = await updateAdminGame(editingGame.id, formData, setEditProgress);
       onGamesChanged(
         games.map((g) => (g.id === updated.id ? { ...g, ...updated } : g))
       );
@@ -237,6 +413,7 @@ export function AdminManageGames({
       setError(err instanceof Error ? err.message : 'Failed to update game');
     } finally {
       setSavingEdit(false);
+      setEditProgress(null);
     }
   };
 
@@ -420,8 +597,18 @@ export function AdminManageGames({
                       {isUrlGame ? t.websiteGameBadge : formatBytes(game.zipSizeBytes, lang)}
                     </span>
                     <span aria-hidden="true">·</span>
+                    <span className="text-amber-300 font-semibold">
+                      {resolveGameDeveloperName(game, fallbackDev)}
+                      {game.version ? ` (v${game.version})` : ''}
+                    </span>
+                    <span aria-hidden="true">·</span>
                     <span>
-                      {t.addedOn}: {formatShortDate(game.createdAt, lang)}
+                      {t.createdAtLabel}: {formatShortDate(game.createdAt, lang)}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-300">
+                      {t.lastUpdatedAtLabel}:{' '}
+                      {formatShortDate(game.updatedAt || game.createdAt, lang)}
                     </span>
                   </p>
                 </div>
@@ -657,6 +844,208 @@ export function AdminManageGames({
                 />
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="edit-game-developer"
+                      className="block text-sm font-semibold text-slate-200"
+                    >
+                      {t.developerListLabel}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setEditNewDevOpen((prev) => !prev)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-bold text-amber-300 cursor-pointer"
+                    >
+                      <UserPlus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{t.newDeveloperBtn}</span>
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Search
+                      className={`w-3.5 h-3.5 text-slate-400 absolute top-1/2 -translate-y-1/2 pointer-events-none ${
+                        lang === 'ar' ? 'right-3' : 'left-3'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      inputMode="search"
+                      dir="auto"
+                      data-testid="edit-game-developer-search"
+                      value={editDeveloperSearch}
+                      onChange={(e) => setEditDeveloperSearch(e.target.value)}
+                      placeholder={t.searchDevelopersPlaceholder}
+                      aria-label={t.searchDevelopersPlaceholder}
+                      className={`w-full min-h-[36px] rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-xs text-slate-100 placeholder:text-slate-500 ${
+                        lang === 'ar' ? 'pr-8 pl-8' : 'pl-8 pr-8'
+                      }`}
+                    />
+                    {editDeveloperSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setEditDeveloperSearch('')}
+                        aria-label={t.clearSearch}
+                        className={`absolute top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-100 cursor-pointer ${
+                          lang === 'ar' ? 'left-2' : 'right-2'
+                        }`}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    id="edit-game-developer"
+                    data-testid="edit-game-developer"
+                    value={
+                      filteredEditDeveloperOptions.some((dev) => dev.name === editDeveloperName)
+                        ? editDeveloperName
+                        : '__custom__'
+                    }
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') {
+                        setEditDeveloperName(e.target.value);
+                      }
+                    }}
+                    className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
+                  >
+                    {!filteredEditDeveloperOptions.some((dev) => dev.name === editDeveloperName) && (
+                      <option value="__custom__" disabled>
+                        {filteredEditDeveloperOptions.length === 0
+                          ? t.noMatchingDevelopers
+                          : editDeveloperName.trim() || t.developerCustomOption}
+                      </option>
+                    )}
+                    {filteredEditDeveloperOptions.map((dev) => (
+                      <option key={dev.id} value={dev.name}>
+                        {dev.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="space-y-1 pt-0.5">
+                    <label
+                      htmlFor="edit-game-developer-input"
+                      className="block text-xs font-medium text-slate-400"
+                    >
+                      {t.developerInputLabel}
+                    </label>
+                    <input
+                      id="edit-game-developer-input"
+                      data-testid="edit-game-developer-input"
+                      type="text"
+                      dir="auto"
+                      list="edit-game-developer-suggestions"
+                      maxLength={GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH}
+                      value={editDeveloperName}
+                      onChange={(e) => setEditDeveloperName(e.target.value)}
+                      placeholder={t.developerInputPlaceholder}
+                      className="w-full min-h-[40px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
+                    />
+                    <datalist id="edit-game-developer-suggestions">
+                      {editDeveloperOptions.map((dev) => (
+                        <option key={`edit-sug-${dev.id}`} value={dev.name} />
+                      ))}
+                    </datalist>
+                  </div>
+                  {editNewDevOpen && (
+                    <div className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        dir="auto"
+                        maxLength={GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH}
+                        value={editNewDevName}
+                        onChange={(e) => setEditNewDevName(e.target.value)}
+                        placeholder={t.newDeveloperNamePlaceholder}
+                        className="flex-1 min-h-[38px] px-3 rounded-lg bg-[#090C12] border border-amber-500/30 text-xs text-slate-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={creatingDev}
+                        onClick={() => void handleQuickCreateDeveloper()}
+                        className="px-3 py-1.5 min-h-[38px] rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                      >
+                        {creatingDev ? t.addingDeveloperBtn : t.addDeveloperSubmit}
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor="edit-game-version"
+                      className="block text-sm font-semibold text-slate-200"
+                    >
+                      {t.versionLabel}
+                    </label>
+                    {hasEditDataChanged && !manualVersionTouched && editBaseline && (
+                      <span
+                        data-testid="edit-version-autobump-badge"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-bold text-emerald-300"
+                      >
+                        <span>{t.versionAutoBumpedBadge}</span>
+                        <span dir="ltr" className="font-mono">
+                          ({editBaseline.version} → {editVersion})
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="edit-game-version"
+                    data-testid="edit-game-version"
+                    type="text"
+                    dir="ltr"
+                    maxLength={GAME_LIMITS.MAX_VERSION_LENGTH}
+                    value={editVersion}
+                    onChange={(e) => {
+                      setManualVersionTouched(true);
+                      setEditVersion(e.target.value);
+                    }}
+                    placeholder="1.1"
+                    className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100 font-mono"
+                  />
+                  <p className="text-[11px] text-slate-400">{t.versionManualHint}</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="edit-game-release-notes"
+                    className="block text-sm font-semibold text-slate-200"
+                  >
+                    {t.releaseNotesLabel}
+                  </label>
+                  <input
+                    id="edit-game-release-notes"
+                    data-testid="edit-game-release-notes"
+                    type="text"
+                    dir="auto"
+                    maxLength={GAME_LIMITS.MAX_RELEASE_NOTES_LENGTH}
+                    value={editReleaseNotes}
+                    onChange={(e) => setEditReleaseNotes(e.target.value)}
+                    placeholder={t.releaseNotesPlaceholder}
+                    className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="edit-game-created-at"
+                    className="block text-sm font-semibold text-slate-200"
+                  >
+                    {t.createdDateOptionalLabel}
+                  </label>
+                  <input
+                    id="edit-game-created-at"
+                    type="date"
+                    dir="ltr"
+                    value={editCreatedAt}
+                    onChange={(e) => setEditCreatedAt(e.target.value)}
+                    className="w-full min-h-[42px] px-3.5 rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-sm text-slate-100"
+                  />
+                </div>
+              </div>
+
               <div className="space-y-1.5">
                 <label
                   htmlFor="edit-game-cover"
@@ -758,6 +1147,46 @@ export function AdminManageGames({
                   </div>
                 )}
               </div>
+
+              {savingEdit && editProgress && (
+                <div
+                  data-testid="edit-upload-progress"
+                  className="rounded-xl bg-[#090C12] border border-amber-500/35 p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-3 text-xs font-semibold">
+                    <span className="text-amber-300">
+                      {editProgress.stage === 'processing'
+                        ? t.uploadProcessingLabel
+                        : t.uploadProgressLabel}
+                    </span>
+                    <span className="tabular-nums text-slate-100 font-bold inline-flex items-center gap-1.5">
+                      <span dir="ltr">{editProgress.percent}%</span>
+                      {editProgress.totalBytes > 0 && editProgress.stage === 'uploading' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {formatBytes(editProgress.loadedBytes, lang)} /{' '}
+                            {formatBytes(editProgress.totalBytes, lang)}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={editProgress.percent}
+                    aria-label={t.uploadProgressLabel}
+                    className="w-full h-2 rounded-full bg-white/10 overflow-hidden"
+                  >
+                    <div
+                      className="h-full bg-amber-400 transition-all duration-150 ease-out rounded-full"
+                      style={{ width: `${editProgress.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button

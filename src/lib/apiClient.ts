@@ -1,11 +1,13 @@
 import type {
   CategoryDefinition,
+  DeveloperDefinition,
   DeviceTarget,
   GameAdRecord,
   GameRecord,
   GameReportReason,
   GameReportRecord,
   GameReportStatus,
+  PublicUserProfile,
   SiteSettings,
 } from '../types/game.ts';
 
@@ -37,7 +39,23 @@ export interface AdminAuthStatus {
   configured: boolean;
   mode: 'env' | 'claimed' | 'unconfigured';
   authenticated: boolean;
-  authMethod: 'password' | null;
+  authMethod: 'password' | 'account' | 'google' | null;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  expiresAt: string;
+  method: 'account' | 'google';
+  user: PublicUserProfile;
+  needsUsername?: boolean;
+}
+
+export interface UsernameCheckResponse {
+  valid: boolean;
+  available: boolean;
+  conflictType?: 'exact' | 'similar';
+  reason?: string;
+  normalized: string;
 }
 
 export interface PreviewResponse {
@@ -53,6 +71,13 @@ export interface AdminGameRecord extends GameRecord {
   adminPreviewUrl?: string;
 }
 
+export interface UploadProgressInfo {
+  percent: number;
+  loadedBytes: number;
+  totalBytes: number;
+  stage: 'uploading' | 'processing';
+}
+
 async function parseJsonOrThrow<T>(res: Response, notifyOn401 = false): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -64,6 +89,79 @@ async function parseJsonOrThrow<T>(res: Response, notifyOn401 = false): Promise<
     throw new Error(msg);
   }
   return data as T;
+}
+
+function uploadFormDataWithProgress<T>(
+  url: string,
+  method: 'POST' | 'PATCH',
+  formData: FormData,
+  onProgress?: (info: UploadProgressInfo) => void,
+  notifyOn401 = true
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    if (adminBearerToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${adminBearerToken}`);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (!onProgress) return;
+      const totalBytes = evt.lengthComputable && evt.total > 0 ? evt.total : 0;
+      const loadedBytes = evt.loaded || 0;
+      const percent =
+        totalBytes > 0
+          ? Math.min(95, Math.max(8, Math.round((loadedBytes / totalBytes) * 95)))
+          : 55;
+      onProgress({
+        percent,
+        loadedBytes,
+        totalBytes,
+        stage: 'uploading',
+      });
+    };
+
+    xhr.upload.onload = () => {
+      onProgress?.({
+        percent: 100,
+        loadedBytes: 0,
+        totalBytes: 0,
+        stage: 'processing',
+      });
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error during upload'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Upload aborted'));
+    };
+
+    xhr.onload = () => {
+      let data: Record<string, unknown> = {};
+      try {
+        data = xhr.responseText ? (JSON.parse(xhr.responseText) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        if (xhr.status === 401 && notifyOn401 && adminBearerToken) {
+          setAdminToken(null);
+          onAdminUnauthorizedCallback?.();
+        }
+        const msg =
+          (typeof data.errorAr === 'string' && data.errorAr) ||
+          (typeof data.error === 'string' && data.error) ||
+          `Request failed (${xhr.status})`;
+        reject(new Error(msg));
+        return;
+      }
+      resolve(data as T);
+    };
+
+    xhr.send(formData);
+  });
 }
 
 export async function fetchPublicGames(): Promise<GameRecord[]> {
@@ -180,7 +278,12 @@ export async function recordTelegramClick(): Promise<number> {
 }
 
 export async function updateAdminSiteSettings(
-  payload: Partial<Pick<SiteSettings, 'telegramUrl' | 'supportUrl' | 'supportNote'>>
+  payload: Partial<
+    Pick<
+      SiteSettings,
+      'telegramUrl' | 'supportUrl' | 'supportNote' | 'developerName' | 'developerBio'
+    >
+  >
 ): Promise<SiteSettings> {
   const res = await fetch('/api/admin/settings', {
     method: 'PATCH',
@@ -277,8 +380,96 @@ export async function loginAdminWithPassword(password: string): Promise<{ token:
   return data;
 }
 
+export async function checkUsernameAvailability(
+  username: string
+): Promise<UsernameCheckResponse> {
+  const res = await fetch(
+    `/api/auth/check-username?username=${encodeURIComponent(username)}`,
+    { headers: adminHeaders() }
+  );
+  return parseJsonOrThrow<UsernameCheckResponse>(res);
+}
+
+export async function registerAccount(payload: {
+  username: string;
+  email: string;
+  password: string;
+  displayName?: string;
+}): Promise<AuthSessionResponse> {
+  const res = await fetch('/api/auth/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<AuthSessionResponse>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function loginWithAccount(payload: {
+  identifier: string;
+  password: string;
+}): Promise<AuthSessionResponse> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<AuthSessionResponse>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function exchangeGoogleIdToken(payload: {
+  idToken: string;
+  username?: string;
+}): Promise<AuthSessionResponse> {
+  const res = await fetch('/api/auth/google', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonOrThrow<AuthSessionResponse>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function updateAccountUsername(
+  username: string
+): Promise<AuthSessionResponse> {
+  const res = await fetch('/api/auth/username', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ username }),
+  });
+  const data = await parseJsonOrThrow<AuthSessionResponse>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function mergeAccountWithAdminPassword(
+  adminPassword: string
+): Promise<AuthSessionResponse> {
+  const res = await fetch('/api/auth/merge-admin', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ adminPassword }),
+  });
+  const data = await parseJsonOrThrow<AuthSessionResponse>(res);
+  setAdminToken(data.token);
+  return data;
+}
+
+export async function fetchCurrentAccount(): Promise<{
+  user: PublicUserProfile | null;
+  isAdmin: boolean;
+}> {
+  const res = await fetch('/api/auth/me', { headers: adminHeaders() });
+  return parseJsonOrThrow<{ user: PublicUserProfile | null; isAdmin: boolean }>(res);
+}
+
 export async function logoutAdmin(): Promise<void> {
-  await fetch('/api/admin/auth/logout', {
+  await fetch('/api/auth/logout', {
     method: 'POST',
     headers: adminHeaders(),
   }).catch(() => undefined);
@@ -304,7 +495,20 @@ export async function previewZipPackage(zipFile: File): Promise<PreviewResponse>
   return parseJsonOrThrow<PreviewResponse>(res, true);
 }
 
-export async function createAdminGame(formData: FormData): Promise<GameRecord> {
+export async function createAdminGame(
+  formData: FormData,
+  onProgress?: (info: UploadProgressInfo) => void
+): Promise<GameRecord> {
+  if (onProgress) {
+    const data = await uploadFormDataWithProgress<{ game: GameRecord }>(
+      '/api/admin/games',
+      'POST',
+      formData,
+      onProgress,
+      true
+    );
+    return data.game;
+  }
   const res = await fetch('/api/admin/games', {
     method: 'POST',
     headers: adminHeaders(),
@@ -314,7 +518,21 @@ export async function createAdminGame(formData: FormData): Promise<GameRecord> {
   return data.game;
 }
 
-export async function updateAdminGame(id: string, formData: FormData): Promise<GameRecord> {
+export async function updateAdminGame(
+  id: string,
+  formData: FormData,
+  onProgress?: (info: UploadProgressInfo) => void
+): Promise<GameRecord> {
+  if (onProgress) {
+    const data = await uploadFormDataWithProgress<{ game: GameRecord }>(
+      `/api/admin/games/${encodeURIComponent(id)}`,
+      'PATCH',
+      formData,
+      onProgress,
+      true
+    );
+    return data.game;
+  }
   const res = await fetch(`/api/admin/games/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: adminHeaders(),
@@ -365,6 +583,38 @@ export async function deleteAdminCategory(
     headers: adminHeaders(),
   });
   return parseJsonOrThrow<{ ok: boolean; categories: CategoryDefinition[] }>(res, true);
+}
+
+export async function fetchAdminDevelopers(): Promise<DeveloperDefinition[]> {
+  const res = await fetch('/api/admin/developers', {
+    headers: adminHeaders(),
+  });
+  const data = await parseJsonOrThrow<{ developers: DeveloperDefinition[] }>(res, true);
+  return data.developers;
+}
+
+export async function createAdminDeveloper(payload: {
+  name: string;
+}): Promise<{ developer: DeveloperDefinition; developers: DeveloperDefinition[] }> {
+  const res = await fetch('/api/admin/developers', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonOrThrow<{
+    developer: DeveloperDefinition;
+    developers: DeveloperDefinition[];
+  }>(res, true);
+}
+
+export async function deleteAdminDeveloper(
+  id: string
+): Promise<{ ok: boolean; developers: DeveloperDefinition[] }> {
+  const res = await fetch(`/api/admin/developers/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: adminHeaders(),
+  });
+  return parseJsonOrThrow<{ ok: boolean; developers: DeveloperDefinition[] }>(res, true);
 }
 
 export async function fetchAdminReports(): Promise<GameReportRecord[]> {

@@ -24,16 +24,21 @@ import {
 import { GAME_CATEGORIES } from '../types/game.ts';
 import type {
   CategoryDefinition,
+  DeveloperDefinition,
   GameRecord,
   GameReportRecord,
   Language,
+  PublicUserProfile,
+  SiteSettings,
 } from '../types/game.ts';
 import type { AdminAuthStatus, AdminGameRecord } from '../lib/apiClient.ts';
 import {
   deleteAdminReport,
   fetchAdminAuthStatus,
+  fetchAdminDevelopers,
   fetchAdminGames,
   fetchAdminReports,
+  fetchSiteSettings,
   logoutAdmin,
   setOnAdminUnauthorized,
   updateAdminReportStatus,
@@ -64,6 +69,11 @@ import { GameCover } from './GameCover.tsx';
 interface AdminDashboardProps {
   lang: Language;
   categories?: CategoryDefinition[];
+  accountUser?: PublicUserProfile | null;
+  googleBusy?: boolean;
+  onGoogleSignIn?: () => Promise<void>;
+  onAccountAuthenticated?: (user: PublicUserProfile) => void;
+  onLogoutAccount?: () => Promise<void>;
   onCategoriesChanged?: (nextCategories: CategoryDefinition[]) => void;
   onToggleLang: () => void;
   onBackHome: () => void;
@@ -73,6 +83,11 @@ interface AdminDashboardProps {
 export function AdminDashboard({
   lang,
   categories = [...GAME_CATEGORIES],
+  accountUser,
+  googleBusy = false,
+  onGoogleSignIn,
+  onAccountAuthenticated,
+  onLogoutAccount,
   onCategoriesChanged,
   onToggleLang,
   onBackHome,
@@ -82,7 +97,9 @@ export function AdminDashboard({
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [games, setGames] = useState<AdminGameRecord[]>([]);
+  const [developers, setDevelopers] = useState<DeveloperDefinition[]>([]);
   const [reports, setReports] = useState<GameReportRecord[]>([]);
+  const [siteSettings, setSiteSettings] = useState<SiteSettings | null>(null);
   const [gamesLoading, setGamesLoading] = useState(false);
   const [reportBusyId, setReportBusyId] = useState<string | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
@@ -97,12 +114,16 @@ export function AdminDashboard({
       setAuthStatus(status);
       if (status.authenticated) {
         setGamesLoading(true);
-        const [gameList, reportList] = await Promise.all([
+        const [gameList, reportList, settingsObj, devList] = await Promise.all([
           fetchAdminGames(),
           fetchAdminReports().catch(() => [] as GameReportRecord[]),
+          fetchSiteSettings().catch(() => null),
+          fetchAdminDevelopers().catch(() => [] as DeveloperDefinition[]),
         ]);
         setGames(gameList);
         setReports(reportList);
+        setDevelopers(devList);
+        if (settingsObj) setSiteSettings(settingsObj);
       }
     } catch {
       // Keep status null or unauthenticated
@@ -114,6 +135,9 @@ export function AdminDashboard({
 
   useEffect(() => {
     void loadStatusAndGames();
+  }, [loadStatusAndGames, accountUser?.id, accountUser?.role]);
+
+  useEffect(() => {
     setOnAdminUnauthorized(() => {
       setGames([]);
       setReports([]);
@@ -128,7 +152,11 @@ export function AdminDashboard({
   );
 
   const handleLogout = async () => {
-    await logoutAdmin();
+    if (onLogoutAccount) {
+      await onLogoutAccount();
+    } else {
+      await logoutAdmin();
+    }
     setGames([]);
     setReports([]);
     await loadStatusAndGames();
@@ -182,8 +210,13 @@ export function AdminDashboard({
       <AdminAuthGate
         lang={lang}
         authStatus={authStatus}
+        accountUser={accountUser}
+        googleBusy={googleBusy}
         onToggleLang={onToggleLang}
         onBackHome={onBackHome}
+        onGoogleSignIn={onGoogleSignIn}
+        onAccountAuthenticated={onAccountAuthenticated}
+        onLogoutAccount={onLogoutAccount}
         onAuthenticated={() => void loadStatusAndGames()}
       />
     );
@@ -212,6 +245,16 @@ export function AdminDashboard({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {accountUser && (
+              <span
+                data-testid="admin-signed-in-account"
+                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#111722] border border-amber-500/30 text-xs font-semibold text-amber-300"
+              >
+                <span dir="ltr">
+                  {accountUser.username ? `@${accountUser.username}` : accountUser.email}
+                </span>
+              </span>
+            )}
             <button
               type="button"
               onClick={onToggleLang}
@@ -532,11 +575,17 @@ export function AdminDashboard({
           <AdminAddGameForm
             lang={lang}
             categories={categories}
+            developers={developers}
+            defaultDeveloperName={siteSettings?.developerName}
             onCategoriesChanged={(nextCategories) => {
               onCategoriesChanged?.(nextCategories);
             }}
+            onDevelopersChanged={(nextDevelopers) => {
+              setDevelopers(nextDevelopers);
+            }}
             onGameCreated={(created: GameRecord) => {
               setGames((prev) => [...prev, created]);
+              void fetchAdminDevelopers().then(setDevelopers).catch(() => {});
               onCatalogUpdated();
             }}
           />
@@ -955,14 +1004,20 @@ export function AdminDashboard({
           <AdminManageGames
             games={games}
             categories={categories}
+            developers={developers}
+            defaultDeveloperName={siteSettings?.developerName}
             lang={lang}
             onCategoriesChanged={(nextCategories) => {
               onCategoriesChanged?.(nextCategories);
+            }}
+            onDevelopersChanged={(nextDevelopers) => {
+              setDevelopers(nextDevelopers);
             }}
             onGamesChanged={(nextGames) => {
               setGames(nextGames);
               const existingIds = new Set(nextGames.map((g) => g.id));
               setReports((prev) => prev.filter((r) => existingIds.has(r.gameId)));
+              void fetchAdminDevelopers().then(setDevelopers).catch(() => {});
               onCatalogUpdated();
             }}
           />

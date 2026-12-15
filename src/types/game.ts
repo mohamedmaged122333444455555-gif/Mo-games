@@ -31,6 +31,9 @@ export interface GameRecord {
   id: string;
   title: string;
   description: string;
+  developerName?: string;
+  version?: string;
+  releaseNotes?: string;
   category: GameCategory;
   coverUrl: string;
   entryUrl: string;
@@ -113,6 +116,8 @@ export interface SiteSettings {
   supportUrl: string;
   supportNote: string;
   telegramClicks: number;
+  developerName?: string;
+  developerBio?: string;
 }
 
 export interface CategoryDefinition {
@@ -120,6 +125,28 @@ export interface CategoryDefinition {
   labelAr: string;
   labelEn: string;
   isCustom?: boolean;
+}
+
+export interface DeveloperDefinition {
+  id: string;
+  name: string;
+  isCustom?: boolean;
+}
+
+export type UserRole = 'user' | 'admin';
+
+export type AuthProviderType = 'password' | 'google';
+
+export interface PublicUserProfile {
+  id: string;
+  username: string;
+  email: string;
+  displayName: string;
+  photoUrl: string;
+  role: UserRole;
+  provider: AuthProviderType;
+  emailVerified: boolean;
+  createdAt: string;
 }
 
 export const GAME_CATEGORIES: CategoryDefinition[] = [
@@ -155,6 +182,10 @@ export const VALID_DEVICE_COMPATIBILITIES: readonly DeviceCompatibility[] = [
 export const GAME_LIMITS = {
   MAX_TITLE_LENGTH: 120,
   MAX_DESCRIPTION_LENGTH: 2000,
+  MAX_DEVELOPER_NAME_LENGTH: 80,
+  MAX_DEVELOPER_BIO_LENGTH: 500,
+  MAX_VERSION_LENGTH: 32,
+  MAX_RELEASE_NOTES_LENGTH: 400,
   MAX_CATEGORY_LABEL_LENGTH: 40,
   MAX_GAME_URL_LENGTH: 1000,
   MAX_COVER_SIZE_BYTES: 10 * 1024 * 1024, // 10 MB

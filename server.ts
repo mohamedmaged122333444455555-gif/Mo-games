@@ -8,6 +8,12 @@ import multer from 'multer';
 import AdmZip from 'adm-zip';
 import dotenv from 'dotenv';
 import {
+  getApp as getFirebaseAdminApp,
+  getApps as getFirebaseAdminApps,
+  initializeApp as initializeFirebaseAdminApp,
+} from 'firebase-admin/app';
+import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
+import {
   GAME_CATEGORIES,
   GAME_LIMITS,
   VALID_CATEGORY_IDS,
@@ -23,7 +29,9 @@ import {
 } from './src/types/game.ts';
 import type {
   AdPlacement,
+  AuthProviderType,
   CategoryDefinition,
+  DeveloperDefinition,
   GameAdRecord,
   GameCategory,
   GameRecord,
@@ -32,8 +40,21 @@ import type {
   GameReportStatus,
   GameSourceType,
   GameStatus,
+  PublicUserProfile,
   SiteSettings,
+  UserRole,
 } from './src/types/game.ts';
+import {
+  USERNAME_LIMITS,
+  checkUsernameCollision,
+  isOwnerAdminEmail,
+  isValidEmail,
+  normalizeEmail,
+  toUsernameKey,
+  toUsernameSkeleton,
+  validateUsername,
+} from './src/lib/accountLogic.ts';
+import { bumpGameVersion } from './src/lib/catalogLogic.ts';
 import {
   injectSandboxStorageShim,
   inspectZipEntries,
@@ -59,13 +80,32 @@ const GAMES_DIR = path.resolve(STORAGE_ROOT, 'games');
 const PREVIEWS_DIR = path.resolve(STORAGE_ROOT, 'previews');
 const CATALOG_FILE = path.resolve(STORAGE_ROOT, 'games.json');
 const CATEGORIES_FILE = path.resolve(STORAGE_ROOT, 'categories.json');
+const DEVELOPERS_FILE = path.resolve(STORAGE_ROOT, 'developers.json');
 const ADS_FILE = path.resolve(STORAGE_ROOT, 'ads.json');
 const REPORTS_FILE = path.resolve(STORAGE_ROOT, 'reports.json');
 const SETTINGS_FILE = path.resolve(STORAGE_ROOT, 'settings.json');
 const ADMIN_AUTH_FILE = path.resolve(STORAGE_ROOT, 'admin-auth.json');
+const USERS_FILE = path.resolve(STORAGE_ROOT, 'users.json');
+
+const OWNER_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'mmmmmoooooolll39@gmail.com')
+  .trim()
+  .toLowerCase();
 
 for (const dir of [STORAGE_ROOT, COVERS_DIR, ADS_DIR, GAMES_DIR, PREVIEWS_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
+}
+
+function getFirebaseAdminAuthVerifier() {
+  const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+  const raw = fs.readFileSync(cfgPath, 'utf8');
+  const cfg = JSON.parse(raw) as { projectId?: string };
+  if (!cfg.projectId || cfg.projectId === 'remixed-project-id') {
+    throw new Error('Firebase projectId is not configured.');
+  }
+  const fbApp = getFirebaseAdminApps().length
+    ? getFirebaseAdminApp()
+    : initializeFirebaseAdminApp({ projectId: cfg.projectId });
+  return getFirebaseAdminAuth(fbApp);
 }
 
 // Ephemeral in-memory HMAC secret when not explicitly set
@@ -81,9 +121,30 @@ interface AdminCredentialStore {
   createdAt: string;
 }
 
+interface StoredUserAccount {
+  id: string;
+  uid?: string;
+  username: string;
+  usernameLower: string;
+  usernameSkeleton: string;
+  email: string;
+  emailLower: string;
+  displayName: string;
+  photoUrl: string;
+  role: UserRole;
+  provider: AuthProviderType;
+  emailVerified: boolean;
+  passwordSalt?: string;
+  passwordHash?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface SessionPayload {
   sub: string;
-  method: 'password';
+  role: UserRole;
+  method: 'password' | 'account' | 'google';
+  userId?: string;
   exp: number;
   jti: string;
 }
@@ -130,6 +191,7 @@ function createAdminSession(sub: string) {
   const exp = Date.now() + SESSION_TTL_MS;
   const payload: SessionPayload = {
     sub,
+    role: 'admin',
     method: 'password',
     exp,
     jti: crypto.randomUUID(),
@@ -138,6 +200,56 @@ function createAdminSession(sub: string) {
     token: signToken(payload),
     expiresAt: new Date(exp).toISOString(),
     method: 'password' as const,
+  };
+}
+
+function createUserSession(account: StoredUserAccount) {
+  const exp = Date.now() + SESSION_TTL_MS;
+  const method: 'account' | 'google' = account.provider === 'google' ? 'google' : 'account';
+  const payload: SessionPayload = {
+    sub: account.id,
+    role: account.role,
+    method,
+    userId: account.id,
+    exp,
+    jti: crypto.randomUUID(),
+  };
+  return {
+    token: signToken(payload),
+    expiresAt: new Date(exp).toISOString(),
+    method,
+    user: serializePublicUser(account),
+  };
+}
+
+function readUsers(): StoredUserAccount[] {
+  try {
+    if (!fs.existsSync(USERS_FILE)) return [];
+    const raw = fs.readFileSync(USERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StoredUserAccount[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeUsers(users: StoredUserAccount[]): void {
+  const tmpFile = `${USERS_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(users, null, 2), 'utf8');
+  fs.renameSync(tmpFile, USERS_FILE);
+}
+
+function serializePublicUser(user: StoredUserAccount): PublicUserProfile {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    displayName: user.displayName,
+    photoUrl: user.photoUrl,
+    role: user.role,
+    provider: user.provider,
+    emailVerified: user.emailVerified,
+    createdAt: user.createdAt,
   };
 }
 
@@ -209,6 +321,80 @@ function readAllCategories(): CategoryDefinition[] {
   return [...GAME_CATEGORIES, ...readCustomCategories()];
 }
 
+function readCustomDevelopers(): DeveloperDefinition[] {
+  try {
+    if (!fs.existsSync(DEVELOPERS_FILE)) return [];
+    const raw = fs.readFileSync(DEVELOPERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: DeveloperDefinition[] = [];
+    for (const item of parsed as Partial<DeveloperDefinition>[]) {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
+      const name = typeof item?.name === 'string' ? item.name.trim() : '';
+      if (!isValidCategoryId(id) || !name) continue;
+      const lower = name.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push({
+        id,
+        name: name.slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH),
+        isCustom: true,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeCustomDevelopers(developers: DeveloperDefinition[]): void {
+  const tmpFile = `${DEVELOPERS_FILE}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(developers, null, 2), 'utf8');
+  fs.renameSync(tmpFile, DEVELOPERS_FILE);
+}
+
+function readAllDevelopers(): DeveloperDefinition[] {
+  const settings = readSiteSettings();
+  const defaultName = (
+    settings.developerName ||
+    DEFAULT_SITE_SETTINGS.developerName ||
+    'محمد ماجد محمد فهمي'
+  ).trim();
+  const list: DeveloperDefinition[] = [
+    {
+      id: 'default',
+      name: defaultName,
+      isCustom: false,
+    },
+  ];
+  const seen = new Set<string>([defaultName.toLowerCase()]);
+
+  for (const dev of readCustomDevelopers()) {
+    const key = dev.name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(dev);
+    }
+  }
+
+  for (const game of readCatalog()) {
+    const devName = typeof game.developerName === 'string' ? game.developerName.trim() : '';
+    if (!devName) continue;
+    const key = devName.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push({
+        id: slugifyCategoryId(devName, 'dev'),
+        name: devName,
+        isCustom: false,
+      });
+    }
+  }
+
+  return list;
+}
+
 function readCatalog(): GameRecord[] {
   try {
     if (!fs.existsSync(CATALOG_FILE)) return [];
@@ -217,6 +403,18 @@ function readCatalog(): GameRecord[] {
     if (!Array.isArray(parsed)) return [];
     return (parsed as GameRecord[]).map((g, idx) => ({
       ...g,
+      developerName:
+        typeof g.developerName === 'string'
+          ? g.developerName.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH)
+          : '',
+      version:
+        typeof g.version === 'string'
+          ? g.version.trim().slice(0, GAME_LIMITS.MAX_VERSION_LENGTH)
+          : '',
+      releaseNotes:
+        typeof g.releaseNotes === 'string'
+          ? g.releaseNotes.trim().slice(0, GAME_LIMITS.MAX_RELEASE_NOTES_LENGTH)
+          : '',
       sourceType:
         g.sourceType === 'url' || /^https?:\/\//i.test(String(g.entryUrl || ''))
           ? 'url'
@@ -273,6 +471,8 @@ const DEFAULT_SITE_SETTINGS: SiteSettings = {
   supportUrl: '',
   supportNote: '',
   telegramClicks: 0,
+  developerName: 'محمد ماجد محمد فهمي',
+  developerBio: 'مطور ألعاب ويب HTML5 ومؤسس منصة MO GAMES للألعاب السريعة على الجوال والكمبيوتر.',
 };
 
 function readSiteSettings(): SiteSettings {
@@ -288,6 +488,14 @@ function readSiteSettings(): SiteSettings {
       supportUrl: typeof parsed.supportUrl === 'string' ? parsed.supportUrl.trim() : '',
       supportNote: typeof parsed.supportNote === 'string' ? parsed.supportNote.trim() : '',
       telegramClicks: Math.max(0, Number(parsed.telegramClicks) || 0),
+      developerName:
+        typeof parsed.developerName === 'string' && parsed.developerName.trim()
+          ? parsed.developerName.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH)
+          : DEFAULT_SITE_SETTINGS.developerName,
+      developerBio:
+        typeof parsed.developerBio === 'string'
+          ? parsed.developerBio.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_BIO_LENGTH)
+          : DEFAULT_SITE_SETTINGS.developerBio,
     };
   } catch {
     return { ...DEFAULT_SITE_SETTINGS };
@@ -512,7 +720,7 @@ interface AuthenticatedRequest extends Request {
   adminSub?: string;
 }
 
-function resolveAdminSession(req: Request): SessionPayload | null {
+function resolveUserSession(req: Request): SessionPayload | null {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
@@ -521,6 +729,15 @@ function resolveAdminSession(req: Request): SessionPayload | null {
   if (!token) return null;
 
   return verifySignedToken<SessionPayload>(token);
+}
+
+function resolveAdminSession(req: Request): SessionPayload | null {
+  const payload = resolveUserSession(req);
+  if (!payload) return null;
+  if (payload.role !== 'admin' && payload.method !== 'password') {
+    return null;
+  }
+  return payload;
 }
 
 async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -644,7 +861,437 @@ async function startServer() {
     serveSandboxedStatic(targetRoot, req, res, next);
   });
 
-  // --- Admin Auth Endpoints (Password Only) ---
+  // --- Unified User Auth Endpoints (Username + Email/Password + Google + Merged Admin) ---
+  app.get('/api/auth/check-username', (req, res) => {
+    const raw = typeof req.query.username === 'string' ? req.query.username : '';
+    const check = validateUsername(raw);
+    if (!check.valid) {
+      res.json({
+        valid: false,
+        available: false,
+        reason: check.reason,
+        normalized: check.normalized,
+      });
+      return;
+    }
+
+    const session = resolveUserSession(req);
+    const collision = checkUsernameCollision(
+      check.normalized,
+      readUsers(),
+      session?.userId
+    );
+
+    res.json({
+      valid: true,
+      available: collision.available,
+      conflictType: collision.conflictType,
+      normalized: check.normalized,
+    });
+  });
+
+  app.post('/api/auth/register', (req, res) => {
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    const rawDisplayName =
+      typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+
+    const usernameCheck = validateUsername(rawUsername);
+    if (!usernameCheck.valid) {
+      const msgMap: Record<string, { en: string; ar: string }> = {
+        empty: { en: 'Username is required.', ar: 'يرجى إدخال اسم المستخدم.' },
+        too_short: {
+          en: 'Username must be at least 3 characters.',
+          ar: 'يجب أن يكون اسم المستخدم 3 أحرف على الأقل.',
+        },
+        too_long: {
+          en: 'Username must be at most 24 characters.',
+          ar: 'الحد الأقصى لاسم المستخدم 24 حرفًا.',
+        },
+        invalid_chars: {
+          en: 'Username may only contain English letters, numbers, ., _ and -.',
+          ar: 'اسم المستخدم يقبل أحرفًا إنجليزية وأرقامًا و (.) و (_) و (-) فقط.',
+        },
+        reserved: {
+          en: 'This username is reserved.',
+          ar: 'اسم المستخدم هذا محجوز ولا يمكن استخدامه.',
+        },
+      };
+      const m = msgMap[usernameCheck.reason || 'invalid_chars'];
+      res.status(400).json({ error: m.en, errorAr: m.ar });
+      return;
+    }
+
+    if (!isValidEmail(rawEmail)) {
+      res.status(400).json({
+        error: 'Please enter a valid email address.',
+        errorAr: 'يرجى إدخال بريد إلكتروني صحيح.',
+      });
+      return;
+    }
+
+    if (
+      rawPassword.length < USERNAME_LIMITS.MIN_PASSWORD_LENGTH ||
+      rawPassword.length > USERNAME_LIMITS.MAX_PASSWORD_LENGTH
+    ) {
+      res.status(400).json({
+        error: 'Password must be between 6 and 128 characters.',
+        errorAr: 'يجب أن تتكون كلمة المرور من 6 إلى 128 حرفًا.',
+      });
+      return;
+    }
+
+    const emailLower = normalizeEmail(rawEmail);
+    if (isOwnerAdminEmail(emailLower, OWNER_ADMIN_EMAIL)) {
+      res.status(403).json({
+        error: 'Owner email must sign in via Google Sign-In.',
+        errorAr: 'بريد مالك المنصة محمي؛ يرجى تسجيل الدخول بحساب جوجل.',
+      });
+      return;
+    }
+
+    const users = readUsers();
+    const collision = checkUsernameCollision(usernameCheck.normalized, users);
+    if (!collision.available) {
+      res.status(409).json({
+        error:
+          collision.conflictType === 'similar'
+            ? 'This username is too similar to an existing username.'
+            : 'This username is already taken.',
+        errorAr:
+          collision.conflictType === 'similar'
+            ? 'اسم المستخدم هذا مشابه لحساب موجود بالفعل، اختر اسمًا مختلفًا.'
+            : 'اسم المستخدم هذا مستخدم بالفعل، اختر اسمًا آخر.',
+      });
+      return;
+    }
+
+    if (users.some((u) => u.emailLower === emailLower)) {
+      res.status(409).json({
+        error: 'An account with this email already exists.',
+        errorAr: 'يوجد حساب مسجل بهذا البريد الإلكتروني بالفعل.',
+      });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPassword(rawPassword, salt);
+    const now = new Date().toISOString();
+    const newUser: StoredUserAccount = {
+      id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+      username: usernameCheck.normalized,
+      usernameLower: usernameCheck.key,
+      usernameSkeleton: usernameCheck.skeleton,
+      email: emailLower,
+      emailLower,
+      displayName: (rawDisplayName || usernameCheck.normalized).slice(
+        0,
+        USERNAME_LIMITS.MAX_DISPLAY_NAME_LENGTH
+      ),
+      photoUrl: '',
+      role: 'user',
+      provider: 'password',
+      emailVerified: false,
+      passwordSalt: salt,
+      passwordHash: hash,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    users.push(newUser);
+    writeUsers(users);
+    res.status(201).json(createUserSession(newUser));
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const rawIdentifier =
+      typeof req.body?.identifier === 'string'
+        ? req.body.identifier.trim()
+        : typeof req.body?.email === 'string'
+          ? req.body.email.trim()
+          : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!rawIdentifier || !password) {
+      res.status(400).json({
+        error: 'Username/email and password are required.',
+        errorAr: 'يرجى إدخال اسم المستخدم أو البريد الإلكتروني وكلمة المرور.',
+      });
+      return;
+    }
+
+    const idLower = rawIdentifier.toLowerCase();
+    const usernameKey = toUsernameKey(rawIdentifier);
+    const users = readUsers();
+    const user = users.find(
+      (u) => u.emailLower === idLower || (u.usernameLower && u.usernameLower === usernameKey)
+    );
+
+    if (!user || !user.passwordSalt || !user.passwordHash) {
+      res.status(401).json({
+        error: 'Invalid credentials.',
+        errorAr: 'اسم المستخدم أو كلمة المرور غير صحيحة.',
+      });
+      return;
+    }
+
+    const computed = Buffer.from(hashPassword(password, user.passwordSalt), 'hex');
+    const expected = Buffer.from(user.passwordHash, 'hex');
+    if (computed.length !== expected.length || !crypto.timingSafeEqual(computed, expected)) {
+      res.status(401).json({
+        error: 'Invalid credentials.',
+        errorAr: 'اسم المستخدم أو كلمة المرور غير صحيحة.',
+      });
+      return;
+    }
+
+    res.json(createUserSession(user));
+  });
+
+  app.post('/api/auth/google', async (req, res) => {
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const requestedUsername =
+      typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+
+    if (!idToken) {
+      res.status(400).json({
+        error: 'Google ID token is required.',
+        errorAr: 'رمز التحقق من جوجل مطلوب.',
+      });
+      return;
+    }
+
+    try {
+      const decoded = await getFirebaseAdminAuthVerifier().verifyIdToken(idToken);
+      const email = normalizeEmail(decoded.email || '');
+      const emailVerified = Boolean(decoded.email_verified);
+      if (!email || !emailVerified) {
+        res.status(401).json({
+          error: 'Verified Google email is required.',
+          errorAr: 'يجب استخدام حساب جوجل ببريد إلكتروني موثّق.',
+        });
+        return;
+      }
+
+      const users = readUsers();
+      const idx = users.findIndex(
+        (u) => (u.uid && u.uid === decoded.uid) || u.emailLower === email
+      );
+      const isOwnerAdmin = isOwnerAdminEmail(email, OWNER_ADMIN_EMAIL) && emailVerified;
+      const now = new Date().toISOString();
+
+      let account: StoredUserAccount;
+      if (idx !== -1) {
+        const existingUser = users[idx];
+        account = {
+          ...existingUser,
+          uid: decoded.uid,
+          email,
+          emailLower: email,
+          displayName: (
+            (typeof decoded.name === 'string' && decoded.name.trim()) ||
+            existingUser.displayName ||
+            email.split('@')[0]
+          ).slice(0, USERNAME_LIMITS.MAX_DISPLAY_NAME_LENGTH),
+          photoUrl:
+            typeof decoded.picture === 'string'
+              ? decoded.picture.slice(0, 1000)
+              : existingUser.photoUrl,
+          emailVerified: true,
+          role: isOwnerAdmin ? 'admin' : existingUser.role,
+          updatedAt: now,
+        };
+        users[idx] = account;
+      } else {
+        account = {
+          id: `usr_${crypto.randomBytes(8).toString('hex')}`,
+          uid: decoded.uid,
+          username: '',
+          usernameLower: '',
+          usernameSkeleton: '',
+          email,
+          emailLower: email,
+          displayName: (
+            (typeof decoded.name === 'string' && decoded.name.trim()) ||
+            email.split('@')[0]
+          ).slice(0, USERNAME_LIMITS.MAX_DISPLAY_NAME_LENGTH),
+          photoUrl: typeof decoded.picture === 'string' ? decoded.picture.slice(0, 1000) : '',
+          role: isOwnerAdmin ? 'admin' : 'user',
+          provider: 'google',
+          emailVerified: true,
+          createdAt: now,
+          updatedAt: now,
+        };
+        users.push(account);
+      }
+
+      if (!account.username && requestedUsername) {
+        const check = validateUsername(requestedUsername);
+        if (!check.valid) {
+          res.status(400).json({
+            error: 'Invalid username format.',
+            errorAr: 'صيغة اسم المستخدم غير صالحة.',
+          });
+          return;
+        }
+        const collision = checkUsernameCollision(check.normalized, users, account.id);
+        if (!collision.available) {
+          res.status(409).json({
+            error: 'Username is already taken or too similar.',
+            errorAr: 'اسم المستخدم هذا محجوز أو مشابه لحساب آخر.',
+          });
+          return;
+        }
+        account.username = check.normalized;
+        account.usernameLower = check.key;
+        account.usernameSkeleton = check.skeleton;
+      }
+
+      writeUsers(users);
+      const session = createUserSession(account);
+      res.json({
+        ...session,
+        needsUsername: false,
+      });
+    } catch {
+      res.status(401).json({
+        error: 'Failed to verify Google sign-in.',
+        errorAr: 'تعذر التحقق من حساب جوجل، يرجى المحاولة مجددًا.',
+      });
+    }
+  });
+
+  app.post('/api/auth/username', (req, res) => {
+    const session = resolveUserSession(req);
+    if (!session?.userId) {
+      res.status(401).json({
+        error: 'Authentication required.',
+        errorAr: 'يرجى تسجيل الدخول أولاً.',
+      });
+      return;
+    }
+
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username : '';
+    const check = validateUsername(rawUsername);
+    if (!check.valid) {
+      res.status(400).json({
+        error: 'Username must be 3-24 English letters, numbers, ., _ or -.',
+        errorAr: 'يجب أن يكون اسم المستخدم من 3 إلى 24 حرفًا إنجليزيًا أو أرقام أو . أو _ أو -.',
+      });
+      return;
+    }
+
+    const users = readUsers();
+    const idx = users.findIndex((u) => u.id === session.userId);
+    if (idx === -1) {
+      res.status(404).json({
+        error: 'Account not found.',
+        errorAr: 'الحساب غير موجود.',
+      });
+      return;
+    }
+
+    const collision = checkUsernameCollision(check.normalized, users, session.userId);
+    if (!collision.available) {
+      res.status(409).json({
+        error:
+          collision.conflictType === 'similar'
+            ? 'This username is too similar to an existing account.'
+            : 'This username is already taken.',
+        errorAr:
+          collision.conflictType === 'similar'
+            ? 'اسم المستخدم هذا مشابه لحساب آخر، اختر اسمًا مختلفًا.'
+            : 'اسم المستخدم هذا مستخدم بالفعل، اختر اسمًا آخر.',
+      });
+      return;
+    }
+
+    users[idx] = {
+      ...users[idx],
+      username: check.normalized,
+      usernameLower: check.key,
+      usernameSkeleton: check.skeleton,
+      updatedAt: new Date().toISOString(),
+    };
+    writeUsers(users);
+    res.json(createUserSession(users[idx]));
+  });
+
+  app.post('/api/auth/merge-admin', (req, res) => {
+    const session = resolveUserSession(req);
+    if (!session?.userId) {
+      res.status(401).json({
+        error: 'Please sign in to your account first.',
+        errorAr: 'يرجى تسجيل الدخول إلى حسابك أولاً.',
+      });
+      return;
+    }
+
+    const adminPassword =
+      typeof req.body?.adminPassword === 'string' ? req.body.adminPassword : '';
+    if (!adminPassword || !verifyEnvOrStoredPassword(adminPassword)) {
+      res.status(401).json({
+        error: 'Incorrect admin password.',
+        errorAr: 'كلمة مرور الإدارة غير صحيحة.',
+      });
+      return;
+    }
+
+    const users = readUsers();
+    const idx = users.findIndex((u) => u.id === session.userId);
+    if (idx === -1) {
+      res.status(404).json({
+        error: 'Account not found.',
+        errorAr: 'الحساب غير موجود.',
+      });
+      return;
+    }
+
+    users[idx] = {
+      ...users[idx],
+      role: 'admin',
+      updatedAt: new Date().toISOString(),
+    };
+    writeUsers(users);
+    res.json(createUserSession(users[idx]));
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const session = resolveUserSession(req);
+    if (!session) {
+      res.json({ user: null, isAdmin: false });
+      return;
+    }
+    if (session.userId) {
+      const user = readUsers().find((u) => u.id === session.userId);
+      if (user) {
+        res.json({
+          user: serializePublicUser(user),
+          isAdmin: user.role === 'admin',
+        });
+        return;
+      }
+    }
+    res.json({
+      user: null,
+      isAdmin: session.role === 'admin' || session.method === 'password',
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      const verified = verifySignedToken<SessionPayload>(token);
+      if (verified?.jti) {
+        revokedTokens.add(verified.jti);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Admin Auth Endpoints (Merged User/Google Admin + Direct Admin Password) ---
   app.get('/api/admin/auth/status', (req, res) => {
     const envPassSet = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length > 0);
     const stored = readAdminCreds();
@@ -1133,6 +1780,93 @@ async function startServer() {
     res.json({ ok: true, categories: readAllCategories() });
   });
 
+  // --- Protected Admin Developers List Endpoints ---
+  app.get('/api/admin/developers', requireAdmin, (_req, res) => {
+    res.json({ developers: readAllDevelopers() });
+  });
+
+  app.post('/api/admin/developers', requireAdmin, (req, res) => {
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const name = rawName.slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH);
+
+    if (!name) {
+      res.status(400).json({
+        error: 'Developer name is required.',
+        errorAr: 'يرجى إدخال اسم المطور الجديد.',
+      });
+      return;
+    }
+
+    const allExisting = readAllDevelopers();
+    const existingMatch = allExisting.find(
+      (d) => d.name.trim().toLowerCase() === name.toLowerCase()
+    );
+    if (existingMatch) {
+      res.status(409).json({
+        error: 'This developer is already in the list.',
+        errorAr: 'هذا المطور مضاف بالفعل في القائمة.',
+      });
+      return;
+    }
+
+    const existingIds = new Set(allExisting.map((d) => d.id));
+    let id = slugifyCategoryId(name, 'dev');
+    if (existingIds.has(id) || id === 'default') {
+      id = `${id.slice(0, 36)}_${crypto.randomBytes(2).toString('hex')}`;
+    }
+
+    const newDev: DeveloperDefinition = {
+      id,
+      name,
+      isCustom: true,
+    };
+
+    const customList = readCustomDevelopers();
+    customList.push(newDev);
+    writeCustomDevelopers(customList);
+
+    res.status(201).json({
+      developer: newDev,
+      developers: readAllDevelopers(),
+    });
+  });
+
+  app.delete('/api/admin/developers/:id', requireAdmin, (req, res) => {
+    const { id } = req.params;
+    if (!isValidCategoryId(id) || id === 'default') {
+      res.status(400).json({
+        error: 'Default developer cannot be deleted.',
+        errorAr: 'لا يمكن حذف المطور الافتراضي.',
+      });
+      return;
+    }
+
+    const customList = readCustomDevelopers();
+    const target = customList.find((d) => d.id === id);
+    if (!target) {
+      res.status(404).json({
+        error: 'Developer not found.',
+        errorAr: 'المطور غير موجود في القائمة المخصصة.',
+      });
+      return;
+    }
+
+    const inUse = readCatalog().some(
+      (g) => (g.developerName || '').trim().toLowerCase() === target.name.trim().toLowerCase()
+    );
+    if (inUse) {
+      res.status(400).json({
+        error: 'Cannot delete a developer assigned to existing games.',
+        errorAr: 'لا يمكن حذف هذا المطور لأنه مرتبط بألعاب حالية.',
+      });
+      return;
+    }
+
+    const nextCustom = customList.filter((d) => d.id !== id);
+    writeCustomDevelopers(nextCustom);
+    res.json({ ok: true, developers: readAllDevelopers() });
+  });
+
   // Create and publish (or save hidden) a new game (ZIP/HTML5 or External Website URL)
   app.post(
     '/api/admin/games',
@@ -1144,6 +1878,25 @@ async function startServer() {
     (req: AuthenticatedRequest, res) => {
       const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
       const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+      const siteSettings = readSiteSettings();
+      const rawDeveloperName =
+        typeof req.body?.developerName === 'string'
+          ? req.body.developerName.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH)
+          : '';
+      const developerName =
+        rawDeveloperName || siteSettings.developerName || DEFAULT_SITE_SETTINGS.developerName || '';
+      const version =
+        typeof req.body?.version === 'string' && req.body.version.trim()
+          ? req.body.version.trim().slice(0, GAME_LIMITS.MAX_VERSION_LENGTH)
+          : '1.0';
+      const releaseNotes =
+        typeof req.body?.releaseNotes === 'string'
+          ? req.body.releaseNotes.trim().slice(0, GAME_LIMITS.MAX_RELEASE_NOTES_LENGTH)
+          : '';
+      const requestedCreatedAt =
+        typeof req.body?.createdAt === 'string' && req.body.createdAt.trim()
+          ? new Date(req.body.createdAt.trim())
+          : null;
       const category = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
       const requestedStatus = req.body?.status === 'hidden' ? 'hidden' : 'published';
       const orientation = normalizeGameOrientation(req.body?.orientation);
@@ -1272,11 +2025,18 @@ async function startServer() {
         const catalog = readCatalog();
         const maxOrder = catalog.reduce((acc, g) => Math.max(acc, g.sortOrder || 0), 0);
         const now = new Date().toISOString();
+        const createdAtIso =
+          requestedCreatedAt && !Number.isNaN(requestedCreatedAt.getTime())
+            ? requestedCreatedAt.toISOString()
+            : now;
 
         const newGame: GameRecord = {
           id: gameId,
           title,
           description,
+          developerName,
+          version,
+          releaseNotes,
           category: category as GameCategory,
           coverUrl: `/storage/covers/${coverFilename}`,
           entryUrl,
@@ -1297,7 +2057,7 @@ async function startServer() {
           maxPlayDurationSec: 0,
           reportsCount: 0,
           ownerUid: req.adminSub || 'local-admin',
-          createdAt: now,
+          createdAt: createdAtIso,
           updatedAt: now,
         };
 
@@ -1384,6 +2144,26 @@ async function startServer() {
         typeof req.body?.description === 'string'
           ? req.body.description.trim()
           : existing.description;
+      const nextDeveloperName =
+        typeof req.body?.developerName === 'string'
+          ? req.body.developerName.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH)
+          : existing.developerName || '';
+      const nextVersion =
+        typeof req.body?.version === 'string'
+          ? req.body.version.trim().slice(0, GAME_LIMITS.MAX_VERSION_LENGTH)
+          : existing.version || '';
+      const nextReleaseNotes =
+        typeof req.body?.releaseNotes === 'string'
+          ? req.body.releaseNotes.trim().slice(0, GAME_LIMITS.MAX_RELEASE_NOTES_LENGTH)
+          : existing.releaseNotes || '';
+      const parsedCreatedAt =
+        typeof req.body?.createdAt === 'string' && req.body.createdAt.trim()
+          ? new Date(req.body.createdAt.trim())
+          : null;
+      const nextCreatedAt =
+        parsedCreatedAt && !Number.isNaN(parsedCreatedAt.getTime())
+          ? parsedCreatedAt.toISOString()
+          : existing.createdAt;
       const nextCategory =
         typeof req.body?.category === 'string'
           ? req.body.category.trim()
@@ -1510,10 +2290,35 @@ async function startServer() {
           nextFileCount = 0;
         }
 
+        const baselineVersion = (existing.version || '1.0').trim() || '1.0';
+        const hasAnyEdit =
+          nextTitle !== existing.title ||
+          nextDescription !== existing.description ||
+          nextDeveloperName !== (existing.developerName || '') ||
+          nextReleaseNotes !== (existing.releaseNotes || '') ||
+          nextCategory !== existing.category ||
+          nextStatus !== existing.status ||
+          nextOrientation !== normalizeGameOrientation(existing.orientation) ||
+          nextDeviceCompatibility !== normalizeDeviceCompatibility(existing.deviceCompatibility) ||
+          nextCreatedAt !== existing.createdAt ||
+          Boolean(coverFile) ||
+          Boolean(zipFile) ||
+          (requestedSourceType === 'url' &&
+            (existing.sourceType !== 'url' ||
+              (Boolean(incomingGameUrl) && incomingGameUrl !== existing.entryUrl)));
+
+        const resolvedVersion =
+          hasAnyEdit && (!nextVersion || nextVersion === baselineVersion)
+            ? bumpGameVersion(baselineVersion)
+            : nextVersion || baselineVersion;
+
         const updatedGame: GameRecord = {
           ...existing,
           title: nextTitle,
           description: nextDescription,
+          developerName: nextDeveloperName,
+          version: resolvedVersion,
+          releaseNotes: nextReleaseNotes,
           category: nextCategory as GameCategory,
           coverUrl: nextCoverUrl,
           entryUrl: nextEntryUrl,
@@ -1524,6 +2329,7 @@ async function startServer() {
           status: nextStatus,
           orientation: nextOrientation,
           deviceCompatibility: nextDeviceCompatibility,
+          createdAt: nextCreatedAt,
           updatedAt: new Date().toISOString(),
         };
 
@@ -1679,6 +2485,14 @@ async function startServer() {
       typeof req.body?.supportNote === 'string'
         ? req.body.supportNote.trim().slice(0, 400)
         : current.supportNote;
+    const rawDeveloperName =
+      typeof req.body?.developerName === 'string'
+        ? req.body.developerName.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_NAME_LENGTH)
+        : current.developerName || DEFAULT_SITE_SETTINGS.developerName;
+    const rawDeveloperBio =
+      typeof req.body?.developerBio === 'string'
+        ? req.body.developerBio.trim().slice(0, GAME_LIMITS.MAX_DEVELOPER_BIO_LENGTH)
+        : current.developerBio || '';
 
     if (rawTelegram && !isSafeActionUrl(rawTelegram)) {
       res.status(400).json({
@@ -1700,6 +2514,8 @@ async function startServer() {
       telegramUrl: rawTelegram || DEFAULT_SITE_SETTINGS.telegramUrl,
       supportUrl: rawSupportUrl,
       supportNote: rawSupportNote,
+      developerName: rawDeveloperName || DEFAULT_SITE_SETTINGS.developerName,
+      developerBio: rawDeveloperBio,
     };
     writeSiteSettings(updated);
     res.json({ settings: updated });

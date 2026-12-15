@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Calendar,
   ExternalLink,
   Eye,
   Flag,
@@ -12,7 +13,9 @@ import {
   Megaphone,
   Minimize2,
   Play,
+  RefreshCw,
   RotateCcw,
+  Search,
   SkipForward,
   Sparkles,
   ThumbsDown,
@@ -46,11 +49,20 @@ import {
   recordTelegramClick,
   submitGameReport,
 } from '../lib/apiClient.ts';
-import { selectActiveAds } from '../lib/catalogLogic.ts';
 import {
+  buildDeveloperLists,
+  filterDeveloperGames,
+  filterPublicGames,
+  resolveGameDeveloperName,
+  selectActiveAds,
+} from '../lib/catalogLogic.ts';
+import {
+  DEVELOPER_NAME_AR,
+  DEVELOPER_NAME_EN,
   formatDislikeCount,
   formatLikeCount,
   formatPlayCount,
+  formatShortDate,
   getCategoryLabel,
   getDeviceCompatibilityLabel,
   getOrientationLabel,
@@ -141,6 +153,11 @@ export function GamePlayerPage({
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [reportSuccess, setReportSuccess] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
+  const [developerModalName, setDeveloperModalName] = useState<string | null>(null);
+  const [developerModalSearch, setDeveloperModalSearch] = useState('');
+  const [playerSearchOpen, setPlayerSearchOpen] = useState(false);
+  const [playerSearchQuery, setPlayerSearchQuery] = useState('');
+  const playerSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const recordedPlayForIdRef = useRef<string | null>(null);
@@ -176,6 +193,7 @@ export function GamePlayerPage({
     setOverlayAdDismissed(false);
     setOverlaySkipSeconds(3);
     setOverlayAdSeed((s) => s + 1);
+    setDeveloperModalName(null);
 
     fetchPublicGameById(gameId)
       .then((loaded) => {
@@ -213,7 +231,9 @@ export function GamePlayerPage({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (reportModalOpen && !reportSubmitting) {
+        if (developerModalName) {
+          setDeveloperModalName(null);
+        } else if (reportModalOpen && !reportSubmitting) {
           setReportModalOpen(false);
         } else if (isExpanded && !isNativeFullscreen) {
           setIsExpanded(false);
@@ -226,7 +246,7 @@ export function GamePlayerPage({
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isExpanded, isNativeFullscreen, reportModalOpen, reportSubmitting]);
+  }, [isExpanded, isNativeFullscreen, reportModalOpen, reportSubmitting, developerModalName]);
 
   // Active play-session duration tracker (tracks visible time once iframe is loaded)
   useEffect(() => {
@@ -380,6 +400,59 @@ export function GamePlayerPage({
     return source ? computeGameDurationMetrics(source) : null;
   }, [allGames, game, gameId]);
 
+  const fallbackDeveloperName =
+    siteSettings?.developerName?.trim() ||
+    (lang === 'ar' ? DEVELOPER_NAME_AR : DEVELOPER_NAME_EN);
+
+  const selectedDeveloperGames = useMemo(() => {
+    if (!developerModalName) return [];
+    const lists = buildDeveloperLists(allGames, {
+      defaultDeveloperName: fallbackDeveloperName,
+    });
+    const targetLower = developerModalName.trim().toLowerCase();
+    const match = lists.find(
+      (d) => d.developerName.trim().toLowerCase() === targetLower
+    );
+    if (match) return match.games;
+    return game ? [game] : [];
+  }, [allGames, developerModalName, fallbackDeveloperName, game]);
+
+  const categoryLabelsMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categories) {
+      map.set(c.id, lang === 'ar' ? c.labelAr : c.labelEn);
+    }
+    return map;
+  }, [categories, lang]);
+
+  const filteredDeveloperModalGames = useMemo(
+    () =>
+      filterDeveloperGames(
+        selectedDeveloperGames,
+        developerModalSearch,
+        categoryLabelsMap
+      ),
+    [selectedDeveloperGames, developerModalSearch, categoryLabelsMap]
+  );
+
+  const playerMatchedGames = useMemo(() => {
+    const q = playerSearchQuery.trim();
+    if (!q) return [];
+    return filterPublicGames(allGames, { query: q }).slice(0, 6);
+  }, [allGames, playerSearchQuery]);
+
+  useEffect(() => {
+    setDeveloperModalSearch('');
+  }, [developerModalName]);
+
+  useEffect(() => {
+    if (!playerSearchOpen) return;
+    const timer = window.setTimeout(() => {
+      playerSearchInputRef.current?.focus();
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [playerSearchOpen]);
+
   const isLiked = likedIds.has(gameId);
   const isDisliked = dislikedIds.has(gameId);
 
@@ -520,6 +593,22 @@ export function GamePlayerPage({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="player-header-search-btn"
+              aria-label={t.headerSearchOpenBtn}
+              aria-expanded={playerSearchOpen}
+              title={t.headerSearchOpenBtn}
+              onClick={() => setPlayerSearchOpen((prev) => !prev)}
+              className={`inline-flex items-center justify-center min-h-[40px] min-w-[40px] px-2.5 rounded-lg border transition-colors cursor-pointer ${
+                playerSearchOpen
+                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                  : 'bg-[#111722] hover:bg-[#171F2E] border-white/10 text-slate-200'
+              }`}
+            >
+              <Search className="w-4 h-4 shrink-0" aria-hidden="true" />
+            </button>
+
             <a
               href={telegramHref}
               target="_blank"
@@ -587,6 +676,103 @@ export function GamePlayerPage({
             )}
           </div>
         </div>
+
+        {playerSearchOpen && (
+          <div
+            data-testid="player-site-search-bar"
+            className="border-t border-white/8 bg-[#0B0F17]/98 px-3 sm:px-6 lg:px-8 py-3"
+          >
+            <div className="max-w-3xl mx-auto space-y-2.5">
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 min-w-0">
+                  <Search
+                    className={`w-4 h-4 text-amber-400 absolute top-1/2 -translate-y-1/2 pointer-events-none ${
+                      lang === 'ar' ? 'right-3.5' : 'left-3.5'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <input
+                    ref={playerSearchInputRef}
+                    type="text"
+                    inputMode="search"
+                    dir="auto"
+                    data-testid="player-site-search-input"
+                    value={playerSearchQuery}
+                    onChange={(e) => setPlayerSearchQuery(e.target.value)}
+                    placeholder={t.headerSearchPlaceholder}
+                    aria-label={t.headerSearchOpenBtn}
+                    className={`w-full min-h-[42px] rounded-lg bg-[#111722] border border-amber-500/35 focus:border-amber-500 focus:outline-none text-sm text-slate-100 placeholder:text-slate-500 ${
+                      lang === 'ar' ? 'pr-10 pl-10' : 'pl-10 pr-10'
+                    }`}
+                  />
+                  {playerSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setPlayerSearchQuery('')}
+                      aria-label={t.clearSearch}
+                      className={`absolute top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-100 cursor-pointer ${
+                        lang === 'ar' ? 'left-2' : 'right-2'
+                      }`}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPlayerSearchOpen(false)}
+                  aria-label={t.closePreview}
+                  className="p-2 min-h-[42px] min-w-[42px] rounded-lg bg-[#111722] hover:bg-[#171F2E] border border-white/10 text-slate-300 cursor-pointer shrink-0 inline-flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {playerSearchQuery.trim() && (
+                <div
+                  data-testid="player-site-search-results"
+                  className="rounded-xl bg-[#111722] border border-white/10 divide-y divide-white/8 max-h-[280px] overflow-y-auto"
+                >
+                  {playerMatchedGames.length === 0 ? (
+                    <p className="px-4 py-3 text-xs text-slate-400 text-center">
+                      {t.headerSearchNoResults}
+                    </p>
+                  ) : (
+                    playerMatchedGames.map((item) => (
+                      <button
+                        key={`psearch-${item.id}`}
+                        type="button"
+                        onClick={() => {
+                          setPlayerSearchOpen(false);
+                          setPlayerSearchQuery('');
+                          onNavigateGame(item.id);
+                        }}
+                        className="w-full text-start px-3 py-2.5 hover:bg-[#171F2E] flex items-center gap-3 transition-colors cursor-pointer"
+                      >
+                        <div className="w-10 aspect-square rounded-lg overflow-hidden border border-white/10 shrink-0 bg-[#090C12]">
+                          <GameCover src={item.coverUrl} alt={item.title} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs sm:text-sm font-bold text-slate-100 truncate">
+                            {item.title}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {getCategoryLabel(item.category, lang, categories)} ·{' '}
+                            {resolveGameDeveloperName(item, fallbackDeveloperName)}
+                          </p>
+                        </div>
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-500 text-slate-950 text-[11px] font-bold shrink-0">
+                          <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                          <span>{t.playNow}</span>
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Main Player Viewport + Side Suggested Games Column */}
@@ -901,6 +1087,64 @@ export function GamePlayerPage({
                         </p>
                       )}
 
+                      {(() => {
+                        const resolvedDeveloper = resolveGameDeveloperName(
+                          game,
+                          fallbackDeveloperName
+                        );
+                        return (
+                          <div
+                            data-testid="player-developer-release-info"
+                            className="pt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-300"
+                          >
+                            <button
+                              type="button"
+                              data-testid="player-developer-btn"
+                              onClick={() => setDeveloperModalName(resolvedDeveloper)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#090C12] hover:bg-[#171F2E] border border-amber-500/35 text-amber-300 font-semibold cursor-pointer transition-colors"
+                            >
+                              <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                {t.developerNameLabel}: {resolvedDeveloper}
+                              </span>
+                            </button>
+                            <span
+                              data-testid="player-game-created-at"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#090C12] border border-white/10 tabular-nums"
+                            >
+                              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                              <span>
+                                {t.createdAtLabel}: {formatShortDate(game.createdAt, lang)}
+                              </span>
+                            </span>
+                            <span
+                              data-testid="player-game-updated-at"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#090C12] border border-emerald-500/25 text-emerald-300 tabular-nums"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                {t.lastUpdatedAtLabel}:{' '}
+                                {formatShortDate(game.updatedAt || game.createdAt, lang)}
+                              </span>
+                            </span>
+                            {game.version && (
+                              <span className="inline-flex items-center px-2 py-1 rounded-md bg-[#090C12] border border-white/10 font-mono text-slate-200">
+                                {t.versionLabel}: v{game.version}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {game.releaseNotes && (
+                        <p
+                          data-testid="player-release-notes"
+                          className="text-xs text-amber-200/85 pt-0.5"
+                        >
+                          {t.releaseNotesLabel}: {game.releaseNotes}
+                        </p>
+                      )}
+
                       {durationMetrics && durationMetrics.playSessionsCount > 0 && (
                         <div
                           data-testid="player-duration-metrics"
@@ -1003,11 +1247,6 @@ export function GamePlayerPage({
                         <span>{t.openExternalSite}</span>
                       </a>
                     )}
-
-                    <div className="flex items-center gap-2 text-xs text-slate-400">
-                      <UserCheck className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
-                      <span>{t.developerCredit}</span>
-                    </div>
                   </div>
                 </section>
               </div>
@@ -1218,6 +1457,163 @@ export function GamePlayerPage({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Developer Games List Modal (Triggered inside GamePlayerPage when clicking Developer Name) */}
+      {developerModalName && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`${t.developerGamesModalTitle}: ${developerModalName}`}
+          data-testid="developer-games-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setDeveloperModalName(null);
+            }
+          }}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="max-w-2xl w-full rounded-2xl bg-[#111722] border border-amber-500/30 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-500/35 text-amber-400 flex items-center justify-center shrink-0">
+                  <UserCheck className="w-5 h-5" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <h3
+                    data-testid="developer-modal-title"
+                    className="text-sm sm:text-base font-extrabold text-slate-50 leading-snug break-words"
+                  >
+                    {t.developerGamesModalTitle}: {developerModalName}
+                  </h3>
+                  <p className="text-xs text-amber-300 font-semibold tabular-nums">
+                    {selectedDeveloperGames.length} {t.developerTotalGamesLabel}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="close-developer-modal-btn"
+                onClick={() => setDeveloperModalName(null)}
+                aria-label={t.closePreview}
+                className="p-2 min-h-[38px] min-w-[38px] rounded-lg bg-[#171F2E] hover:bg-[#1E293B] border border-white/10 text-slate-300 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-4 sm:px-5 pt-3 pb-2 border-b border-white/8 bg-[#0D121B]">
+              <div className="relative">
+                <Search
+                  className={`w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 pointer-events-none ${
+                    lang === 'ar' ? 'right-3' : 'left-3'
+                  }`}
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  inputMode="search"
+                  dir="auto"
+                  data-testid="developer-modal-search"
+                  value={developerModalSearch}
+                  onChange={(e) => setDeveloperModalSearch(e.target.value)}
+                  placeholder={t.searchDeveloperGamesPlaceholder}
+                  aria-label={t.searchDeveloperGamesPlaceholder}
+                  className={`w-full min-h-[40px] rounded-lg bg-[#090C12] border border-white/10 focus:border-amber-500 focus:outline-none text-xs sm:text-sm text-slate-100 placeholder:text-slate-500 ${
+                    lang === 'ar' ? 'pr-9 pl-9' : 'pl-9 pr-9'
+                  }`}
+                />
+                {developerModalSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setDeveloperModalSearch('')}
+                    aria-label={t.clearSearch}
+                    className={`absolute top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-100 cursor-pointer ${
+                      lang === 'ar' ? 'left-2' : 'right-2'
+                    }`}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="p-4 sm:p-5 overflow-y-auto space-y-2.5">
+              {filteredDeveloperModalGames.length === 0 ? (
+                <p className="py-6 text-center text-xs sm:text-sm text-slate-400">
+                  {t.noMatchingDeveloperGames}
+                </p>
+              ) : (
+                filteredDeveloperModalGames.map((devGame) => {
+                const isCurrent = devGame.id === game?.id;
+                return (
+                  <button
+                    key={`dev-modal-${devGame.id}`}
+                    type="button"
+                    data-testid={`developer-modal-game-${devGame.id}`}
+                    onClick={() => {
+                      setDeveloperModalName(null);
+                      if (!isCurrent) {
+                        onNavigateGame(devGame.id);
+                      }
+                    }}
+                    className={`w-full text-start rounded-xl p-3 border flex items-center gap-3 transition-colors cursor-pointer ${
+                      isCurrent
+                        ? 'bg-amber-500/10 border-amber-500/45'
+                        : 'bg-[#090C12] hover:bg-[#171F2E] border-white/10 hover:border-amber-500/40'
+                    }`}
+                  >
+                    <div className="w-14 aspect-square rounded-lg overflow-hidden border border-white/10 shrink-0 bg-[#111722]">
+                      <GameCover src={devGame.coverUrl} alt={devGame.title} />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-slate-100 truncate">
+                          {devGame.title}
+                        </p>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {devGame.version && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#111722] border border-white/10 text-[10px] font-mono text-amber-300">
+                              v{devGame.version}
+                            </span>
+                          )}
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 text-slate-950 text-[11px] font-bold">
+                            <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                            <span>{t.playNow}</span>
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-400 truncate">
+                        {getCategoryLabel(devGame.category, lang, categories)}
+                        {devGame.description?.trim() ? ` · ${devGame.description}` : ''}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-400 tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Eye className="w-3 h-3 text-amber-400 shrink-0" aria-hidden="true" />
+                          <span>{formatPlayCount(devGame.playsCount, lang)}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Calendar className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>
+                            {t.createdAtLabel}: {formatShortDate(devGame.createdAt, lang)}
+                          </span>
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-emerald-300">
+                          <RefreshCw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>
+                            {t.lastUpdatedAtLabel}:{' '}
+                            {formatShortDate(devGame.updatedAt || devGame.createdAt, lang)}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+              )}
+            </div>
           </div>
         </div>
       )}

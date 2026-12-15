@@ -9,22 +9,27 @@ import type {
   GameAdRecord,
   GameRecord,
   Language,
+  PublicUserProfile,
   RecentPlayEntry,
   SiteSettings,
 } from './types/game.ts';
 import {
+  exchangeGoogleIdToken,
   fetchPublicAds,
   fetchPublicCategories,
   fetchPublicGames,
   fetchSiteSettings,
+  logoutAdmin,
   toggleGameDislike,
   toggleGameLike,
 } from './lib/apiClient.ts';
+import { toUsernameKey, toUsernameSkeleton } from './lib/accountLogic.ts';
 import { auth, googleProvider } from './lib/firebase.ts';
 import { detectDeviceTarget } from './lib/recommendationAlgorithm.ts';
 import {
   fetchPlayerProgress,
   fetchPublishedGamesFromFirestore,
+  reserveUsernameInFirestore,
   syncLikeToFirestore,
   syncPlayerProfile,
   syncRecentPlayToFirestore,
@@ -34,6 +39,8 @@ import { Header } from './components/Header.tsx';
 import { StorefrontHome } from './components/StorefrontHome.tsx';
 import { GamePlayerPage } from './components/GamePlayerPage.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
+import { AuthModal } from './components/AuthModal.tsx';
+import type { AuthModalMode } from './components/AuthModal.tsx';
 import { StartupLaunchPopups } from './components/StartupLaunchPopups.tsx';
 import type { LaunchPopupStage } from './components/StartupLaunchPopups.tsx';
 import {
@@ -134,7 +141,10 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Player Google Auth & Progress state
+  // Unified Auth & Player Google Cloud Progress state
+  const [accountUser, setAccountUser] = useState<PublicUserProfile | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('login');
   const [playerUser, setPlayerUser] = useState<User | null>(null);
   const [playerSyncBusy, setPlayerSyncBusy] = useState(false);
   const [playerAuthError, setPlayerAuthError] = useState<string | null>(null);
@@ -144,6 +154,7 @@ export default function App() {
   );
   const [recentPlays, setRecentPlays] = useState<RecentPlayEntry[]>(() => readGuestRecent());
   const [sortMode, setSortMode] = useState<CatalogSortMode>('smart');
+  const [searchQuery, setSearchQuery] = useState('');
   const [deviceTarget, setDeviceTarget] = useState<DeviceTarget>(() =>
     detectDeviceTarget(
       window.innerWidth,
@@ -170,9 +181,11 @@ export default function App() {
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
 
-  // Show Telegram -> Support popup once 10 seconds after entering the storefront
+  // Show Telegram -> Support popup once 10 seconds after entering the storefront (never interrupt active modals)
   useEffect(() => {
     if (
+      authModalOpen ||
+      supportModalOpen ||
       !shouldScheduleSiteEntryPopup({
         view: route.view,
         completedThisVisit: sitePopupCompleted,
@@ -186,7 +199,7 @@ export default function App() {
       setSitePopupStage('telegram');
     }, SITE_ENTRY_POPUP_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [route.view, sitePopupCompleted, sitePopupStage]);
+  }, [authModalOpen, supportModalOpen, route.view, sitePopupCompleted, sitePopupStage]);
 
   // Listen to browser navigation
   useEffect(() => {
@@ -197,7 +210,7 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Track Player Google Auth & sync progress with Firestore
+  // Track Player Google Auth, exchange ID token with server for unified/admin session & sync Firestore progress
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       if (!user || !user.emailVerified) {
@@ -206,6 +219,16 @@ export default function App() {
       }
       setPlayerUser(user);
       setPlayerAuthError(null);
+
+      let syncedUsername = '';
+      user
+        .getIdToken()
+        .then((idToken) => exchangeGoogleIdToken({ idToken }))
+        .then((session) => {
+          syncedUsername = session.user.username || '';
+          setAccountUser(session.user);
+        })
+        .catch(() => undefined);
 
       // Merge local guest likes & recent plays with Firestore cloud progress
       fetchPlayerProgress(user.uid)
@@ -251,7 +274,9 @@ export default function App() {
 
           const totalPlays = mergedRecent.reduce((sum, r) => sum + r.playCount, 0);
           const lastPlayedId = mergedRecent[0]?.gameId || cloud.lastPlayedGameId || '';
-          await syncPlayerProfile(user, totalPlays, lastPlayedId).catch(() => undefined);
+          await syncPlayerProfile(user, totalPlays, lastPlayedId, syncedUsername).catch(
+            () => undefined
+          );
         })
         .catch(() => {
           // Keep local progress if Firestore offline
@@ -339,7 +364,13 @@ export default function App() {
     setPlayerAuthError(null);
     setPlayerSyncBusy(true);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(auth, googleProvider);
+      if (cred.user?.emailVerified) {
+        const idToken = await cred.user.getIdToken();
+        const session = await exchangeGoogleIdToken({ idToken });
+        setAccountUser(session.user);
+        setAuthModalOpen(false);
+      }
     } catch (err) {
       setPlayerAuthError(
         err instanceof Error ? err.message : 'Google sign-in failed'
@@ -352,12 +383,45 @@ export default function App() {
   const handlePlayerSignOut = useCallback(async () => {
     setPlayerSyncBusy(true);
     try {
-      await signOut(auth);
+      await logoutAdmin();
+      await signOut(auth).catch(() => undefined);
       setPlayerUser(null);
+      setAccountUser(null);
     } finally {
       setPlayerSyncBusy(false);
     }
   }, []);
+
+  const handleOpenAuthModal = useCallback((mode: AuthModalMode = 'login') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
+  }, []);
+
+  const handleAccountAuthenticated = useCallback(
+    (user: PublicUserProfile, options?: { needsUsername?: boolean }) => {
+      setAccountUser(user);
+      if (options?.needsUsername && user.provider !== 'google') {
+        setAuthModalMode('choose_username');
+        setAuthModalOpen(true);
+      } else {
+        setAuthModalOpen(false);
+      }
+
+      if (user.username && playerUser?.emailVerified) {
+        const key = toUsernameKey(user.username);
+        const skeleton = toUsernameSkeleton(user.username);
+        void reserveUsernameInFirestore(playerUser, user.username, key, skeleton).catch(
+          () => undefined
+        );
+        const totalPlays = recentPlays.reduce((sum, item) => sum + item.playCount, 0);
+        const lastPlayedId = recentPlays[0]?.gameId || '';
+        void syncPlayerProfile(playerUser, totalPlays, lastPlayedId, user.username).catch(
+          () => undefined
+        );
+      }
+    },
+    [playerUser, recentPlays]
+  );
 
   const handleToggleLike = useCallback(
     (gameId: string) => {
@@ -533,14 +597,30 @@ export default function App() {
 
   if (route.view === 'admin') {
     return (
-      <AdminDashboard
-        lang={lang}
-        categories={categories}
-        onCategoriesChanged={(nextCategories) => setCategories(nextCategories)}
-        onToggleLang={toggleLang}
-        onBackHome={() => navigate('/')}
-        onCatalogUpdated={() => void loadGames()}
-      />
+      <>
+        <AdminDashboard
+          lang={lang}
+          categories={categories}
+          accountUser={accountUser}
+          googleBusy={playerSyncBusy}
+          onGoogleSignIn={handlePlayerGoogleSignIn}
+          onAccountAuthenticated={(user) => handleAccountAuthenticated(user)}
+          onLogoutAccount={handlePlayerSignOut}
+          onCategoriesChanged={(nextCategories) => setCategories(nextCategories)}
+          onToggleLang={toggleLang}
+          onBackHome={() => navigate('/')}
+          onCatalogUpdated={() => void loadGames()}
+        />
+        <AuthModal
+          open={authModalOpen}
+          initialMode={authModalMode}
+          lang={lang}
+          googleBusy={playerSyncBusy}
+          onClose={() => setAuthModalOpen(false)}
+          onGoogleSignIn={handlePlayerGoogleSignIn}
+          onAuthenticated={handleAccountAuthenticated}
+        />
+      </>
     );
   }
 
@@ -589,9 +669,26 @@ export default function App() {
       <Header
         lang={lang}
         siteSettings={siteSettings}
+        accountUser={accountUser}
+        games={games}
+        categories={categories}
+        searchQuery={searchQuery}
+        onSearchQueryChange={setSearchQuery}
         onNavigate={navigate}
         onJumpSection={handleJumpSection}
         onOpenSupport={() => setSupportModalOpen(true)}
+        onOpenAuthModal={handleOpenAuthModal}
+        onLogout={() => void handlePlayerSignOut()}
+      />
+
+      <AuthModal
+        open={authModalOpen}
+        initialMode={authModalMode}
+        lang={lang}
+        googleBusy={playerSyncBusy}
+        onClose={() => setAuthModalOpen(false)}
+        onGoogleSignIn={handlePlayerGoogleSignIn}
+        onAuthenticated={handleAccountAuthenticated}
       />
 
       {sitePopupStage !== 'ready' && (
@@ -626,20 +723,25 @@ export default function App() {
         <StorefrontHome
           games={games}
           categories={categories}
+          siteSettings={siteSettings}
           loading={loading}
           error={error}
           lang={lang}
           deviceTarget={deviceTarget}
           playerUser={playerUser}
+          accountUser={accountUser}
           playerSyncBusy={playerSyncBusy}
           playerAuthError={playerAuthError}
           likedIds={likedIds}
           dislikedIds={dislikedIds}
           recentPlays={recentPlays}
           sortMode={sortMode}
+          searchQuery={searchQuery}
+          onSearchQueryChange={setSearchQuery}
           onChangeSortMode={setSortMode}
           onToggleLike={handleToggleLike}
           onToggleDislike={handleToggleDislike}
+          onOpenAuthModal={handleOpenAuthModal}
           onPlayerGoogleSignIn={() => void handlePlayerGoogleSignIn()}
           onPlayerSignOut={() => void handlePlayerSignOut()}
           onToggleLang={toggleLang}
@@ -658,13 +760,6 @@ export default function App() {
               className="hover:text-slate-100 transition-colors cursor-pointer"
             >
               {lang === 'ar' ? 'English' : 'العربية'}
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/admin')}
-              className="hover:text-slate-100 transition-colors cursor-pointer"
-            >
-              {t.navAdmin}
             </button>
           </div>
         </div>

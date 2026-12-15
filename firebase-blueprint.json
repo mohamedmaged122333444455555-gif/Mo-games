@@ -17,6 +17,24 @@
           "maxLength": 2000,
           "description": "Brief description and controls guide for the game."
         },
+        "developerName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Name of the game creator or developer."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Current release version of the game."
+        },
+        "releaseNotes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Notes describing the latest released update."
+        },
         "category": {
           "type": "string",
           "minLength": 1,
@@ -111,6 +129,13 @@
           "maxLength": 120,
           "description": "Player public display name."
         },
+        "username": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_.\\-]*$",
+          "description": "Unique public username handle."
+        },
         "photoUrl": {
           "type": "string",
           "minLength": 0,
@@ -134,6 +159,42 @@
         }
       },
       "required": ["displayName", "photoUrl", "totalPlays", "lastPlayedGameId", "updatedAt"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Unique lowercase username reservation enforcing no duplicates across accounts.",
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_.\\-]+$"
+        },
+        "usernameLower": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_.\\-]+$"
+        },
+        "usernameSkeleton": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9]+$"
+        },
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["username", "usernameLower", "usernameSkeleton", "uid", "createdAt"]
     },
     "PlayerRecentPlay": {
       "title": "PlayerRecentPlay",
@@ -199,6 +260,10 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/PlayerProfile" },
       "description": "Private player profile progress owned by userId."
+    },
+    "/usernames/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameReservation" },
+      "description": "Public unique username reservation lookup without PII."
     },
     "/users/{userId}/recentPlays/{gameId}": {
       "schema": { "$ref": "#/entities/PlayerRecentPlay" },

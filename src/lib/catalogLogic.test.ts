@@ -10,12 +10,17 @@ import {
   validateGameMetadata,
 } from '../types/game.ts';
 import {
+  buildDeveloperLists,
+  bumpGameVersion,
   computeAdminStats,
+  filterDeveloperGames,
+  filterDevelopersList,
   filterPublicGames,
   getMostPlayedGames,
   getRecentlyAddedGames,
   getSuggestedGames,
   reorderGameIds,
+  resolveGameDeveloperName,
   selectActiveAds,
 } from './catalogLogic.ts';
 
@@ -308,4 +313,124 @@ test('custom category IDs, slugs, validation, and admin stats work end-to-end', 
   assert.equal(horrorStat.count, 1);
   assert.equal(horrorStat.plays, 10);
 });
+
+test('buildDeveloperLists groups games by developer with earliest createdAt and latest updatedAt', () => {
+  const devGames: GameRecord[] = [
+    {
+      ...sampleGames[0],
+      id: 'd1',
+      developerName: 'استوديو النجم',
+      version: '1.2',
+      createdAt: '2026-12-01T10:00:00.000Z',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      playsCount: 40,
+      likesCount: 6,
+    },
+    {
+      ...sampleGames[1],
+      id: 'd2',
+      developerName: 'استوديو النجم',
+      version: '2.0',
+      createdAt: '2026-12-03T10:00:00.000Z',
+      updatedAt: '2026-12-12T10:00:00.000Z',
+      playsCount: 100,
+      likesCount: 14,
+    },
+    {
+      ...sampleGames[2],
+      id: 'd3',
+      developerName: 'استوديو النجم',
+      status: 'hidden',
+      createdAt: '2026-11-20T10:00:00.000Z',
+      updatedAt: '2026-12-13T10:00:00.000Z',
+    },
+    {
+      ...sampleGames[3],
+      id: 'd4',
+      developerName: '',
+      createdAt: '2026-12-05T10:00:00.000Z',
+      updatedAt: '2026-12-08T10:00:00.000Z',
+      playsCount: 25,
+      likesCount: 3,
+    },
+  ];
+
+  assert.equal(resolveGameDeveloperName(devGames[3], 'محمد ماجد محمد فهمي'), 'محمد ماجد محمد فهمي');
+
+  const publicLists = buildDeveloperLists(devGames, {
+    defaultDeveloperName: 'محمد ماجد محمد فهمي',
+  });
+  assert.equal(publicLists.length, 2);
+  assert.equal(publicLists[0].developerName, 'استوديو النجم');
+  assert.equal(publicLists[0].gamesCount, 2);
+  assert.equal(publicLists[0].totalPlays, 140);
+  assert.equal(publicLists[0].totalLikes, 20);
+  assert.equal(publicLists[0].firstCreatedAt, '2026-12-01T10:00:00.000Z');
+  assert.equal(publicLists[0].latestUpdatedAt, '2026-12-12T10:00:00.000Z');
+  assert.deepEqual(
+    publicLists[0].games.map((g) => g.id),
+    ['d2', 'd1']
+  );
+
+  const adminLists = buildDeveloperLists(devGames, {
+    defaultDeveloperName: 'محمد ماجد محمد فهمي',
+    includeHidden: true,
+  });
+  assert.equal(adminLists[0].gamesCount, 3);
+  assert.equal(adminLists[0].hiddenCount, 1);
+  assert.equal(adminLists[0].publishedCount, 2);
+  assert.equal(adminLists[0].firstCreatedAt, '2026-11-20T10:00:00.000Z');
+  assert.equal(adminLists[0].latestUpdatedAt, '2026-12-13T10:00:00.000Z');
+});
+
+test('filterDevelopersList, filterDeveloperGames, and filterPublicGames support developer search', () => {
+  const devs = [
+    { id: 'default', name: 'محمد ماجد محمد فهمي', isCustom: false },
+    { id: 'alpha', name: 'Studio Alpha', isCustom: true },
+    { id: 'nova', name: 'Nova Games', isCustom: true },
+  ];
+  assert.deepEqual(
+    filterDevelopersList(devs, 'alpha').map((d) => d.id),
+    ['alpha']
+  );
+  assert.deepEqual(
+    filterDevelopersList(devs, '  ').map((d) => d.id),
+    ['default', 'alpha', 'nova']
+  );
+
+  const devGames: GameRecord[] = [
+    { ...sampleGames[0], id: 'dg1', title: 'Alpha Drift', developerName: 'Studio Alpha' },
+    { ...sampleGames[1], id: 'dg2', title: 'Puzzle Storm', developerName: 'Nova Games' },
+  ];
+  assert.deepEqual(
+    filterPublicGames(devGames, { query: 'studio alpha' }).map((g) => g.id),
+    ['dg1']
+  );
+
+  const catLabels = new Map([
+    ['racing', 'سباق'],
+    ['puzzle', 'ذكاء'],
+  ]);
+  assert.deepEqual(
+    filterDeveloperGames(devGames, 'سباق', catLabels).map((g) => g.id),
+    ['dg1']
+  );
+  assert.equal(
+    filterDeveloperGames(devGames, 'storm', catLabels).map((g) => g.id).join(','),
+    'dg2'
+  );
+});
+
+test('bumpGameVersion increments version strings cleanly across edits', () => {
+  assert.equal(bumpGameVersion(''), '1.1');
+  assert.equal(bumpGameVersion('1.0'), '1.1');
+  assert.equal(bumpGameVersion('1.9'), '1.10');
+  assert.equal(bumpGameVersion('v2.3'), 'v2.4');
+  assert.equal(bumpGameVersion('1.2.0'), '1.2.1');
+  assert.equal(bumpGameVersion('2'), '2.1');
+  assert.equal(bumpGameVersion('beta'), 'beta.1');
+});
+
+
+
 

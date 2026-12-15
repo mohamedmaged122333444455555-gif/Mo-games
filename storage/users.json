@@ -1,0 +1,35 @@
+[
+  {
+    "id": "usr_945cdb5462950b5e",
+    "uid": "vgizelKGVbOlmhaG0ncV7ehXudz2",
+    "username": "mohamedmaged122333",
+    "usernameLower": "mohamedmaged122333",
+    "usernameSkeleton": "mohamedmaged122333",
+    "email": "mohamedmaged122333444455555@gmail.com",
+    "emailLower": "mohamedmaged122333444455555@gmail.com",
+    "displayName": "محمد ماجد",
+    "photoUrl": "https://lh3.googleusercontent.com/a/ACg8ocIEc3maZcEXctP2dwDNmfA-tnI2-8Q534lt8pkKW2nhwNiJKm18=s96-c",
+    "role": "user",
+    "provider": "google",
+    "emailVerified": true,
+    "createdAt": "2026-12-14T09:07:00.622Z",
+    "updatedAt": "2026-12-14T09:14:51.202Z"
+  },
+  {
+    "id": "usr_8b21a07c2b310080",
+    "username": "admin.mo.games",
+    "usernameLower": "admin.mo.games",
+    "usernameSkeleton": "adminmogames",
+    "email": "mmmmmoooooolll39@gmail.com",
+    "emailLower": "mmmmmoooooolll39@gmail.com",
+    "displayName": "MO GAMES Admin",
+    "photoUrl": "",
+    "role": "admin",
+    "provider": "password",
+    "emailVerified": true,
+    "passwordSalt": "6cbb00a3beef7a051bbc242253280ea9",
+    "passwordHash": "487f3d5cf22d1e436936ebfc02e041b9d77a7cafc4d19532772fb3dc15a33376abac08146a3521baa95280d089866772d5e80b9947f5298f7dc09f166e490fe9",
+    "createdAt": "2026-12-14T09:15:12.577Z",
+    "updatedAt": "2026-12-14T09:15:12.577Z"
+  }
+]

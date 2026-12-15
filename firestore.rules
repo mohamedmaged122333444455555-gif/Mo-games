@@ -10,6 +10,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidUsernameKey(key) {
+      return key is string && key.size() >= 3 && key.size() <= 24 && key.matches('^[a-z0-9_.\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -36,12 +40,23 @@ service cloud.firestore {
 
     function isValidPlayerProfile(data) {
       return data.keys().hasAll(['displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'])
-        && data.keys().hasOnly(['displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'])
+        && data.keys().hasOnly(['displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt', 'username'])
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('username' in data) || (data.username is string && data.username.size() <= 24 && data.username.matches('^[a-zA-Z0-9_.\\-]*$')))
         && data.photoUrl is string && data.photoUrl.size() <= 1000
         && data.totalPlays is int && data.totalPlays >= 0
         && data.lastPlayedGameId is string && data.lastPlayedGameId.size() <= 128
         && data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameReservation(data, usernameKey) {
+      return data.keys().hasAll(['username', 'usernameLower', 'usernameSkeleton', 'uid', 'createdAt'])
+        && data.keys().hasOnly(['username', 'usernameLower', 'usernameSkeleton', 'uid', 'createdAt'])
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 24 && data.username.matches('^[a-zA-Z0-9_.\\-]+$')
+        && data.usernameLower is string && data.usernameLower == usernameKey
+        && data.usernameSkeleton is string && data.usernameSkeleton.size() >= 1 && data.usernameSkeleton.size() <= 24 && data.usernameSkeleton.matches('^[a-z0-9]+$')
+        && data.uid is string && isValidId(data.uid)
+        && data.createdAt is timestamp;
     }
 
     function isValidRecentPlay(data, gameId) {
@@ -69,7 +84,22 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Player progress & profile (strictly isolated to authenticated Google owner)
+    // Unique username reservations (single-doc lookup only, no list enumeration, no PII)
+    match /usernames/{usernameLower} {
+      allow get: if isValidUsernameKey(usernameLower);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidUsernameKey(usernameLower)
+        && isValidUsernameReservation(incoming(), usernameLower)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified()
+        && isValidUsernameKey(usernameLower)
+        && existing().uid == request.auth.uid;
+    }
+
+    // Player progress & profile (strictly isolated to authenticated owner)
     match /users/{userId} {
       allow get: if isOwner(userId);
       allow list: if false;
@@ -82,7 +112,7 @@ service cloud.firestore {
         && isValidPlayerProfile(incoming())
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'
+          'displayName', 'username', 'photoUrl', 'totalPlays', 'lastPlayedGameId', 'updatedAt'
         ]);
 
       allow delete: if isOwner(userId);

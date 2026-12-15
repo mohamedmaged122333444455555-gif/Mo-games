@@ -1,5 +1,6 @@
 import type {
   CategoryDefinition,
+  DeveloperDefinition,
   GameAdRecord,
   GameCategory,
   GameRecord,
@@ -293,10 +294,63 @@ export function filterPublicGames(
       if (!q) return true;
       return (
         game.title.toLowerCase().includes(q) ||
-        game.description.toLowerCase().includes(q)
+        game.description.toLowerCase().includes(q) ||
+        (game.developerName || '').toLowerCase().includes(q)
       );
     })
     .sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+export function filterDevelopersList(
+  developers: readonly DeveloperDefinition[],
+  query: string
+): DeveloperDefinition[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...developers];
+  return developers.filter((dev) => dev.name.toLowerCase().includes(q));
+}
+
+export function filterDeveloperGames(
+  games: readonly GameRecord[],
+  query: string,
+  categoryLabels?: ReadonlyMap<string, string>
+): GameRecord[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...games];
+  return games.filter((game) => {
+    const categoryLabel = (categoryLabels?.get(game.category) || game.category).toLowerCase();
+    return (
+      game.title.toLowerCase().includes(q) ||
+      (game.description || '').toLowerCase().includes(q) ||
+      categoryLabel.includes(q)
+    );
+  });
+}
+
+export function bumpGameVersion(currentVersion?: string): string {
+  const raw = (currentVersion || '').trim();
+  if (!raw) return '1.1';
+
+  const dottedMatch = raw.match(/^(.*?)(\d+)\.(\d+)$/);
+  if (dottedMatch) {
+    const [, prefix, major, minor] = dottedMatch;
+    const nextMinor = Number(minor) + 1;
+    return `${prefix}${major}.${nextMinor}`;
+  }
+
+  const singleIntMatch = raw.match(/^([vV]?)(\d+)$/);
+  if (singleIntMatch) {
+    const [, prefix, major] = singleIntMatch;
+    return `${prefix}${major}.1`;
+  }
+
+  const trailingDigitsMatch = raw.match(/^(.*?)(\d+)([^\d]*)$/);
+  if (trailingDigitsMatch) {
+    const [, prefix, num, suffix] = trailingDigitsMatch;
+    return `${prefix}${Number(num) + 1}${suffix}`;
+  }
+
+  return `${raw}.1`;
 }
 
 export function getRecentlyAddedGames(games: readonly GameRecord[], limit = 12): GameRecord[] {
@@ -369,3 +423,108 @@ export function reorderGameIds(
   next[swapIndex] = temp;
   return next;
 }
+
+export interface DeveloperListSummary {
+  developerName: string;
+  gamesCount: number;
+  publishedCount: number;
+  hiddenCount: number;
+  totalPlays: number;
+  totalLikes: number;
+  firstCreatedAt: string;
+  latestUpdatedAt: string;
+  games: GameRecord[];
+}
+
+export function resolveGameDeveloperName(
+  game: Pick<GameRecord, 'developerName'>,
+  fallbackDeveloperName = 'محمد ماجد محمد فهمي'
+): string {
+  const own = typeof game.developerName === 'string' ? game.developerName.trim() : '';
+  if (own) return own;
+  const fallback = fallbackDeveloperName.trim();
+  return fallback || 'محمد ماجد محمد فهمي';
+}
+
+export function buildDeveloperLists(
+  games: readonly GameRecord[],
+  options?: {
+    defaultDeveloperName?: string;
+    includeHidden?: boolean;
+  }
+): DeveloperListSummary[] {
+  const includeHidden = Boolean(options?.includeHidden);
+  const defaultDev =
+    typeof options?.defaultDeveloperName === 'string' && options.defaultDeveloperName.trim()
+      ? options.defaultDeveloperName.trim()
+      : 'محمد ماجد محمد فهمي';
+
+  const groups = new Map<string, GameRecord[]>();
+  for (const game of games) {
+    if (!includeHidden && game.status !== 'published') continue;
+    const devName = resolveGameDeveloperName(game, defaultDev);
+    const list = groups.get(devName) || [];
+    list.push(game);
+    groups.set(devName, list);
+  }
+
+  const summaries: DeveloperListSummary[] = [];
+  for (const [developerName, devGames] of groups.entries()) {
+    const sortedGames = devGames.slice().sort((a, b) => {
+      const bUpdated = Date.parse(b.updatedAt || b.createdAt) || 0;
+      const aUpdated = Date.parse(a.updatedAt || a.createdAt) || 0;
+      if (bUpdated !== aUpdated) return bUpdated - aUpdated;
+      return (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
+    });
+
+    let publishedCount = 0;
+    let hiddenCount = 0;
+    let totalPlays = 0;
+    let totalLikes = 0;
+    let earliestMs = Number.POSITIVE_INFINITY;
+    let firstCreatedAt = sortedGames[0]?.createdAt || '';
+    let latestMs = Number.NEGATIVE_INFINITY;
+    let latestUpdatedAt = sortedGames[0]?.updatedAt || sortedGames[0]?.createdAt || '';
+
+    for (const g of sortedGames) {
+      if (g.status === 'published') publishedCount += 1;
+      else hiddenCount += 1;
+      totalPlays += Math.max(0, Number(g.playsCount) || 0);
+      totalLikes += Math.max(0, Number(g.likesCount) || 0);
+
+      const createdMs = Date.parse(g.createdAt);
+      if (Number.isFinite(createdMs) && createdMs < earliestMs) {
+        earliestMs = createdMs;
+        firstCreatedAt = g.createdAt;
+      }
+
+      const updatedIso = g.updatedAt || g.createdAt;
+      const updatedMs = Date.parse(updatedIso);
+      if (Number.isFinite(updatedMs) && updatedMs > latestMs) {
+        latestMs = updatedMs;
+        latestUpdatedAt = updatedIso;
+      }
+    }
+
+    summaries.push({
+      developerName,
+      gamesCount: sortedGames.length,
+      publishedCount,
+      hiddenCount,
+      totalPlays,
+      totalLikes,
+      firstCreatedAt,
+      latestUpdatedAt,
+      games: sortedGames,
+    });
+  }
+
+  return summaries.sort((a, b) => {
+    if (b.gamesCount !== a.gamesCount) return b.gamesCount - a.gamesCount;
+    const bLatest = Date.parse(b.latestUpdatedAt) || 0;
+    const aLatest = Date.parse(a.latestUpdatedAt) || 0;
+    if (bLatest !== aLatest) return bLatest - aLatest;
+    return a.developerName.localeCompare(b.developerName);
+  });
+}
+
